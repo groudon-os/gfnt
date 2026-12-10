@@ -1369,6 +1369,177 @@ region text
         report(tr, ok, "10. Regression: read_entire_file rejects overflow (-1) & WOFF1 checks exact totalSfntSize")
     end
 
+    // ========================================================================
+    // Test 11: Canonical 5-Face System Pack Synthesis (Sans, Mono, Auto & Negative)
+    // ========================================================================
+
+    function face_family_equals(pack: *const u8, face_idx: u64, expected: *const u8, exp_len: u64): bool
+        local str_off: u64 = read_u32_le(pack, 24) as u64
+        local dir_off: u64 = fmt.FILE_HEADER_SIZE + face_idx * fmt.FACE_DIR_SIZE
+        local face_off: u64 = read_u32_le(pack, dir_off) as u64
+        local fh: *const fmt.FaceHeader = ((pack as usize) + (face_off as usize)) as *const fmt.FaceHeader
+        if (fh.family_len as u64) ~= exp_len then
+            return false
+        end
+        local sptr: *const u8 = ((pack as usize) + (str_off as usize) + (fh.family_off as usize)) as *const u8
+        local i: u64 = 0
+        while i < exp_len do
+            if sptr[i] ~= expected[i] then
+                return false
+            end
+            i += 1
+        end
+        return true
+    end
+
+    function test_synthesize_system_pack(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local ok: bool = true
+
+        // Load canonical 5-face default pack into pool_buf
+        local def_rlen: i64 = io.read_entire_file("assets/rayquaza/fonts/fonts.gfnt", b.pool_buf, b.pool_cap)
+        if def_rlen <= 0 then
+            report(tr, false, "11. synthesize_system_pack (default fonts.gfnt missing)")
+            return
+        end
+        local def_len: u64 = def_rlen as u64
+
+        // Build 1-face custom Sans GFNT ("MiniCFF") into out_buf
+        local otf_len: u64 = build_minimal_cff_otf(b.in_buf, b.in_cap)
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = otf_len
+        cp.dst = b.out_buf
+        cp.dst_cap = b.out_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = fmt.ROLE_SANS
+        cp.options.slant = fmt.SLANT_UPRIGHT
+        cp.options.weight = 400
+        cp.options.family_ptr = "MiniCFF"
+        cp.options.family_len = 7
+        cp.options.style_ptr = "Regular"
+        cp.options.style_len = 7
+        cp.out_bytes = 0
+        if conv.convert_font(&cp) ~= fmt.OK then ok = false end
+        local sans_len: u64 = cp.out_bytes
+
+        // 11a: 1-face custom Sans + default 5-face (ROLE_AUTO) -> slots 0..3 custom (400/500/600/700), slot 4 default Mono
+        local sp: conv.SystemPackParams
+        sp.custom_data = b.out_buf as *const u8
+        sp.custom_len = sans_len
+        sp.default_data = b.pool_buf as *const u8
+        sp.default_len = def_len
+        sp.dst = b.out2_buf
+        sp.dst_cap = b.out2_cap
+        sp.out_bytes = 0
+        sp.role_hint = conv.ROLE_AUTO
+
+        if ok and conv.synthesize_system_pack(&sp) ~= fmt.OK then ok = false end
+        if ok then
+            local pack: *const u8 = b.out2_buf as *const u8
+            if fmt.verify_pack(pack, sp.out_bytes) ~= fmt.OK then ok = false end
+            if read_u16_le(pack, 6) ~= 5 then ok = false end
+
+            local want_w: [5]u16
+            want_w[0] = 400
+            want_w[1] = 500
+            want_w[2] = 600
+            want_w[3] = 700
+            want_w[4] = 400
+            local si: u64 = 0
+            while si < 5 do
+                local dir_off: u64 = fmt.FILE_HEADER_SIZE + si * fmt.FACE_DIR_SIZE
+                if read_u16_le(pack, dir_off + 10) ~= want_w[si] then ok = false end
+                if si < 4 then
+                    if pack[dir_off + 8] ~= fmt.ROLE_SANS then ok = false end
+                    if not face_family_equals(pack, si, "MiniCFF", 7) then ok = false end
+                else
+                    if pack[dir_off + 8] ~= fmt.ROLE_MONO then ok = false end
+                    if not face_family_equals(pack, si, "Roboto Mono", 11) then ok = false end
+                end
+                si += 1
+            end
+        end
+
+        // Build 1-face custom Mono GFNT ("CustomMono") from real RobotoMono-Regular.ttf into out_buf
+        local mono_rlen: i64 = io.read_entire_file("assets/rayquaza/fonts/RobotoMono-Regular.ttf", b.in_buf, b.in_cap)
+        if mono_rlen <= 0 then
+            ok = false
+        else
+            cp.src = b.in_buf as *const u8
+            cp.src_len = mono_rlen as u64
+            cp.dst = b.out_buf
+            cp.dst_cap = b.out_cap
+            cp.options.repertoire = conv.REP_SYSTEM_UI
+            cp.options.role = fmt.ROLE_MONO
+            cp.options.slant = fmt.SLANT_UPRIGHT
+            cp.options.weight = 400
+            cp.options.family_ptr = "CustomMono"
+            cp.options.family_len = 10
+            cp.options.style_ptr = "Regular"
+            cp.options.style_len = 7
+            cp.out_bytes = 0
+            if conv.convert_font(&cp) ~= fmt.OK then ok = false end
+        end
+        local mono_len: u64 = cp.out_bytes
+
+        // 11b: 1-face custom Mono + default 5-face (ROLE_MONO) -> slots 0..3 default Inter, slot 4 CustomMono
+        if ok then
+            sp.custom_data = b.out_buf as *const u8
+            sp.custom_len = mono_len
+            sp.default_data = b.pool_buf as *const u8
+            sp.default_len = def_len
+            sp.dst = b.out2_buf
+            sp.dst_cap = b.out2_cap
+            sp.out_bytes = 0
+            sp.role_hint = fmt.ROLE_MONO
+            if conv.synthesize_system_pack(&sp) ~= fmt.OK then ok = false end
+            if ok then
+                local pack: *const u8 = b.out2_buf as *const u8
+                if fmt.verify_pack(pack, sp.out_bytes) ~= fmt.OK then ok = false end
+                if not face_family_equals(pack, 0, "Inter", 5) then ok = false end
+                if not face_family_equals(pack, 3, "Inter", 5) then ok = false end
+                if not face_family_equals(pack, 4, "CustomMono", 10) then ok = false end
+            end
+        end
+
+        // 11c: 1-face custom Mono + default 5-face (ROLE_AUTO) -> ALL 5 slots CustomMono (400..700 + Mono 400)
+        if ok then
+            sp.role_hint = conv.ROLE_AUTO
+            sp.out_bytes = 0
+            if conv.synthesize_system_pack(&sp) ~= fmt.OK then ok = false end
+            if ok then
+                local pack: *const u8 = b.out2_buf as *const u8
+                if fmt.verify_pack(pack, sp.out_bytes) ~= fmt.OK then ok = false end
+                local si: u64 = 0
+                while si < 5 do
+                    if not face_family_equals(pack, si, "CustomMono", 10) then ok = false end
+                    si += 1
+                end
+            end
+        end
+
+        // 11d: Negative boundary tests
+        if ok then
+            sp.role_hint = 99
+            if conv.synthesize_system_pack(&sp) ~= fmt.ERR_INVALID_ARG then ok = false end
+
+            sp.role_hint = conv.ROLE_AUTO
+            sp.default_data = b.out_buf as *const u8
+            sp.default_len = mono_len // only 1 face, not 5!
+            if conv.synthesize_system_pack(&sp) ~= fmt.ERR_BAD_FACE_COUNT then ok = false end
+
+            sp.default_data = b.pool_buf as *const u8
+            sp.default_len = def_len
+            sp.dst_cap = 64
+            if conv.synthesize_system_pack(&sp) ~= fmt.ERR_BUFFER_TOO_SMALL then ok = false end
+        end
+
+        report(tr, ok, "11. synthesize_system_pack: 1-face Sans/Mono/Auto -> 5-face canonical GFNT v2 + negative checks")
+    end
+
     export function run_all_tests(bufs: *TestBuffers): u64
         print_str("=== GFNT v2 Freestanding Library & Converter Host Test Suite ===\n")
         local tr: TestRunner
@@ -1386,6 +1557,7 @@ region text
         test_regression_monotonic_layout(&tr)
         test_regression_cff_fuel_exhaust(&tr)
         test_regression_io_and_woff_exact(&tr)
+        test_synthesize_system_pack(&tr)
 
         print_str("=== Summary: ")
         print_u64(tr.passed)

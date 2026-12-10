@@ -146,11 +146,19 @@ contract handle_merge
     stack_net 0
 end
 
+contract handle_convert_system
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_max 1024
+    stack_net 0
+end
+
 contract run_worker
     inputs    none
     outputs   none
     clobbers  abi.volatile_gp, flags
-    stack_max 1024
+    stack_max 1280
     stack_net 0
 end
 
@@ -1075,6 +1083,305 @@ region text, exec, align=16
             ret
         end
 
+    // handle_convert_system(arg0=channel_h, arg1=req_ptr, arg2=in0_va, arg3=in0_len, arg4=in1_va, arg5=in1_len)
+    // Input 0: raw .ttf/.otf/.woff OR already-compiled GFNT v2 pack.
+    // Input 1: verified RO default 5-face system GFNT v2 pack.
+    // Produces a canonical 5-face sealed RO GFNT v2 pack via conv.synthesize_system_pack.
+    align 4
+    handle_convert_system:
+        do
+            let ch_h @ abi.s0, req_p @ abi.s1, in0_va @ abi.s2, in0_len @ abi.s3, def_va @ abi.s4, def_len @ abi.s5
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(params: u8[conv.ConvertParams.SIZE], sparams: u8[conv.SystemPackParams.SIZE], scr_vmo: u64, scr_va: u64, scr_sz: u64, tmp_vmo: u64, tmp_va: u64, tmp_sz: u64, out_vmo: u64, out_va: u64, out_sz: u64, cust_va: u64, cust_len: u64, st_save: u64), align 16
+                ch_h := a0
+                req_p := a1
+                in0_va := a2
+                in0_len := a3
+                def_va := a4
+                def_len := a5
+                t0 = 0
+                mem64[stack + frame.scr_vmo] = t0
+                mem64[stack + frame.scr_va] = t0
+                mem64[stack + frame.scr_sz] = t0
+                mem64[stack + frame.tmp_vmo] = t0
+                mem64[stack + frame.tmp_va] = t0
+                mem64[stack + frame.tmp_sz] = t0
+                mem64[stack + frame.out_vmo] = t0
+                mem64[stack + frame.out_va] = t0
+                mem64[stack + frame.out_sz] = t0
+                mem64[stack + frame.cust_va] = t0
+                mem64[stack + frame.cust_len] = t0
+
+                // 1. Check whether input 0 is already a GFNT v2 pack ("GFNT" LE at +0)
+                if in0_len >=u fmt.FILE_HEADER_SIZE then
+                    t0:32 = mem32[in0_va + 0]
+                    movi @t1, proto.GFNT_MAGIC
+                    if t0:32 == t1:32 then
+                        a0 := in0_va
+                        a1 := in0_len
+                        invoke fmt.verify_pack
+                        if r0 ~= fmt.OK then
+                            a1 := r0
+                            a0 := ch_h
+                            invoke send_error_reply
+                            goto .done
+                        end
+                        mem64[stack + frame.cust_va] = in0_va
+                        mem64[stack + frame.cust_len] = in0_len
+                        goto .do_synthesize
+                    end
+                end
+
+                // 2. Otherwise convert raw TTF/OTF/WOFF1 -> temporary single-face GFNT v2 pack
+                a0 := in0_len
+                movi @t0, SCRATCH_MIN_BYTES
+                a0 += t0
+                invoke align_up_page
+                movi @t0, SCRATCH_MAX_BYTES
+                if r0 >u t0 then
+                    r0 := t0
+                end
+                movi @t0, SCRATCH_MIN_BYTES
+                if r0 <u t0 then
+                    r0 := t0
+                end
+                mem64[stack + frame.scr_sz] = r0
+                a0 := r0
+                invoke alloc_rw_vmo
+                if r0 == 0 then
+                    t0 = mem64[stack + frame.scr_sz]
+                    movi @t1, SCRATCH_MIN_BYTES
+                    if t0 >u t1 then
+                        mem64[stack + frame.scr_sz] = t1
+                        a0 := t1
+                        invoke alloc_rw_vmo
+                    end
+                end
+                if r0 == 0 then
+                    a0 := ch_h
+                    a1 = fmt.ERR_SCRATCH_TOO_SMALL
+                    invoke send_error_reply
+                    goto .done
+                end
+                mem64[stack + frame.scr_va] = r0
+                mem64[stack + frame.scr_vmo] = r1
+
+                a0 := in0_len
+                a0 <<= 1
+                movi @t0, WORK_OUT_EXTRA_BYTES
+                a0 += t0
+                invoke align_up_page
+                movi @t0, WORK_OUT_MAX_BYTES
+                if r0 >u t0 then
+                    r0 := t0
+                end
+                movi @t0, WORK_OUT_BASE_BYTES
+                if r0 <u t0 then
+                    r0 := t0
+                end
+                mem64[stack + frame.tmp_sz] = r0
+                a0 := r0
+                invoke alloc_rw_vmo
+                if r0 == 0 then
+                    t0 = mem64[stack + frame.tmp_sz]
+                    movi @t1, WORK_OUT_BASE_BYTES
+                    if t0 >u t1 then
+                        mem64[stack + frame.tmp_sz] = t1
+                        a0 := t1
+                        invoke alloc_rw_vmo
+                    end
+                end
+                if r0 == 0 then
+                    movi @t1, WORK_OUT_FALLBACK_BYTES
+                    mem64[stack + frame.tmp_sz] = t1
+                    a0 := t1
+                    invoke alloc_rw_vmo
+                end
+                if r0 == 0 then
+                    a0 = mem64[stack + frame.scr_vmo]
+                    a1 = mem64[stack + frame.scr_va]
+                    a2 = mem64[stack + frame.scr_sz]
+                    invoke unmap_and_close_vmo
+                    a0 := ch_h
+                    a1 = fmt.ERR_BUFFER_TOO_SMALL
+                    invoke send_error_reply
+                    goto .done
+                end
+                mem64[stack + frame.tmp_va] = r0
+                mem64[stack + frame.tmp_vmo] = r1
+
+                addr_stack @a0, frame.params
+                a1 = conv.ConvertParams.SIZE
+                invoke conv.zero_bytes
+
+                addr_stack @t0, frame.params
+                mem64[t0 + conv.ConvertParams.src] = in0_va
+                mem64[t0 + conv.ConvertParams.src_len] = in0_len
+                t1 = mem64[stack + frame.tmp_va]
+                mem64[t0 + conv.ConvertParams.dst] = t1
+                t1 = mem64[stack + frame.tmp_sz]
+                mem64[t0 + conv.ConvertParams.dst_cap] = t1
+                t1 = mem64[stack + frame.scr_va]
+                mem64[t0 + conv.ConvertParams.scratch] = t1
+                t1 = mem64[stack + frame.scr_sz]
+                mem64[t0 + conv.ConvertParams.scratch_cap] = t1
+
+                t1 = mem16[req_p + proto.GfntRequest.repertoire]
+                mem32[t0 + conv.ConvertParams.options + conv.ConvertOptions.repertoire] = t1:32
+                t1 = mem8[req_p + proto.GfntRequest.role]
+                mem8[t0 + conv.ConvertParams.options + conv.ConvertOptions.role] = t1
+                t1 = mem8[req_p + proto.GfntRequest.slant]
+                mem8[t0 + conv.ConvertParams.options + conv.ConvertOptions.slant] = t1
+                t1 = mem16[req_p + proto.GfntRequest.weight]
+                mem16[t0 + conv.ConvertParams.options + conv.ConvertOptions.weight] = t1
+
+                a0 := t0
+                invoke conv.convert_font
+                mem64[stack + frame.st_save] = r0
+
+                // Immediately release scratch VmObj to reclaim Job quota before synthesis
+                a0 = mem64[stack + frame.scr_vmo]
+                a1 = mem64[stack + frame.scr_va]
+                a2 = mem64[stack + frame.scr_sz]
+                invoke unmap_and_close_vmo
+                t0 = 0
+                mem64[stack + frame.scr_vmo] = t0
+                mem64[stack + frame.scr_va] = t0
+                mem64[stack + frame.scr_sz] = t0
+
+                t0 = mem64[stack + frame.st_save]
+                if t0 ~= fmt.OK then
+                    a0 = mem64[stack + frame.tmp_vmo]
+                    a1 = mem64[stack + frame.tmp_va]
+                    a2 = mem64[stack + frame.tmp_sz]
+                    invoke unmap_and_close_vmo
+                    a0 := ch_h
+                    a1 = mem64[stack + frame.st_save]
+                    invoke send_error_reply
+                    goto .done
+                end
+
+                t0 = mem64[stack + frame.tmp_va]
+                mem64[stack + frame.cust_va] = t0
+                addr_stack @t1, frame.params
+                t0 = mem64[t1 + conv.ConvertParams.out_bytes]
+                mem64[stack + frame.cust_len] = t0
+
+            .do_synthesize:
+                // 3. Allocate synthesis output arena: min(align_up(cust_len*5 + def_len + 4 KiB), MAX_INPUT_BYTES)
+                a0 = mem64[stack + frame.cust_len]
+                t0 := a0
+                a0 <<= 2
+                a0 += t0                        // cust_len * 5
+                a0 += def_len
+                movi @t0, typ.PAGE_SIZE
+                a0 += t0
+                invoke align_up_page
+                movi @t0, proto.MAX_INPUT_BYTES
+                if r0 == 0 then
+                    r0 := t0
+                elseif r0 >u t0 then
+                    r0 := t0
+                end
+                mem64[stack + frame.out_sz] = r0
+                a0 := r0
+                invoke alloc_rw_vmo
+                if r0 == 0 then
+                    movi @t1, WORK_OUT_MAX_BYTES
+                    t0 = mem64[stack + frame.out_sz]
+                    if t0 >u t1 then
+                        mem64[stack + frame.out_sz] = t1
+                        a0 := t1
+                        invoke alloc_rw_vmo
+                    end
+                end
+                if r0 == 0 then
+                    movi @t1, WORK_OUT_BASE_BYTES
+                    t0 = mem64[stack + frame.out_sz]
+                    if t0 >u t1 then
+                        mem64[stack + frame.out_sz] = t1
+                        a0 := t1
+                        invoke alloc_rw_vmo
+                    end
+                end
+                if r0 == 0 then
+                    movi @t1, WORK_OUT_FALLBACK_BYTES
+                    mem64[stack + frame.out_sz] = t1
+                    a0 := t1
+                    invoke alloc_rw_vmo
+                end
+                if r0 == 0 then
+                    a0 = mem64[stack + frame.tmp_vmo]
+                    a1 = mem64[stack + frame.tmp_va]
+                    a2 = mem64[stack + frame.tmp_sz]
+                    invoke unmap_and_close_vmo
+                    a0 := ch_h
+                    a1 = fmt.ERR_BUFFER_TOO_SMALL
+                    invoke send_error_reply
+                    goto .done
+                end
+                mem64[stack + frame.out_va] = r0
+                mem64[stack + frame.out_vmo] = r1
+
+                // 4. Populate SystemPackParams & synthesize canonical 5-face pack
+                addr_stack @a0, frame.sparams
+                a1 = conv.SystemPackParams.SIZE
+                invoke conv.zero_bytes
+
+                addr_stack @t0, frame.sparams
+                t1 = mem64[stack + frame.cust_va]
+                mem64[t0 + conv.SystemPackParams.custom_data] = t1
+                t1 = mem64[stack + frame.cust_len]
+                mem64[t0 + conv.SystemPackParams.custom_len] = t1
+                mem64[t0 + conv.SystemPackParams.default_data] = def_va
+                mem64[t0 + conv.SystemPackParams.default_len] = def_len
+                t1 = mem64[stack + frame.out_va]
+                mem64[t0 + conv.SystemPackParams.dst] = t1
+                t1 = mem64[stack + frame.out_sz]
+                mem64[t0 + conv.SystemPackParams.dst_cap] = t1
+                t1 = mem8[req_p + proto.GfntRequest.role]
+                mem8[t0 + conv.SystemPackParams.role_hint] = t1
+
+                a0 := t0
+                invoke conv.synthesize_system_pack
+                mem64[stack + frame.st_save] = r0
+
+                // 5. Release temporary converted GFNT buffer immediately before trimming/sealing
+                a0 = mem64[stack + frame.tmp_vmo]
+                a1 = mem64[stack + frame.tmp_va]
+                a2 = mem64[stack + frame.tmp_sz]
+                invoke unmap_and_close_vmo
+                t0 = 0
+                mem64[stack + frame.tmp_vmo] = t0
+                mem64[stack + frame.tmp_va] = t0
+                mem64[stack + frame.tmp_sz] = t0
+
+                t0 = mem64[stack + frame.st_save]
+                if t0 ~= fmt.OK then
+                    a0 = mem64[stack + frame.out_vmo]
+                    a1 = mem64[stack + frame.out_va]
+                    a2 = mem64[stack + frame.out_sz]
+                    invoke unmap_and_close_vmo
+                    a0 := ch_h
+                    a1 = mem64[stack + frame.st_save]
+                    invoke send_error_reply
+                    goto .done
+                end
+
+                // 6. Trim, seal RO, and send GfntReply + attenuated RO out_vmo
+                addr_stack @t0, frame.sparams
+                a4 = mem64[t0 + conv.SystemPackParams.out_bytes]
+                a0 := ch_h
+                a1 = mem64[stack + frame.out_vmo]
+                a2 = mem64[stack + frame.out_va]
+                a3 = mem64[stack + frame.out_sz]
+                invoke publish_output_vmo
+            .done:
+            end
+            ret
+        end
+
     // run_worker() — Mode A: Confined single-shot RPC worker on HANDLE_GFNT_CTL (Slot 3)
     align 4
     run_worker:
@@ -1207,6 +1514,41 @@ region text, exec, align=16
                         err_code = fmt.ERR_INVALID_ARG
                         goto .reply_err
                     end
+                elseif op == proto.OP_CONVERT_SYSTEM then
+                    if rx_hcnt ~= 2 then
+                        err_code = fmt.ERR_INVALID_ARG
+                        goto .reply_err
+                    end
+                    a0 = mem16[t0 + proto.GfntRequest.repertoire]
+                    if a0 >u conv.REP_SYSTEM_UI then
+                        err_code = fmt.ERR_INVALID_ARG
+                        goto .reply_err
+                    end
+                    a0 = mem8[t0 + proto.GfntRequest.role]
+                    if a0 ~= conv.ROLE_AUTO then
+                        if a0 >u fmt.ROLE_MAX then
+                            err_code = fmt.ERR_INVALID_ARG
+                            goto .reply_err
+                        end
+                    end
+                    a0 = mem8[t0 + proto.GfntRequest.slant]
+                    if a0 ~= conv.SLANT_AUTO then
+                        if a0 >u fmt.SLANT_MAX then
+                            err_code = fmt.ERR_INVALID_ARG
+                            goto .reply_err
+                        end
+                    end
+                    a0 = mem16[t0 + proto.GfntRequest.weight]
+                    if a0 ~= conv.WEIGHT_AUTO then
+                        if a0 <u fmt.MIN_WEIGHT then
+                            err_code = fmt.ERR_INVALID_ARG
+                            goto .reply_err
+                        end
+                        if a0 >u fmt.MAX_WEIGHT then
+                            err_code = fmt.ERR_INVALID_ARG
+                            goto .reply_err
+                        end
+                    end
                 else
                     err_code = fmt.ERR_INVALID_ARG
                     goto .reply_err
@@ -1243,10 +1585,22 @@ region text, exec, align=16
                         err_code = fmt.ERR_INVALID_ARG
                         goto .reply_err
                     end
-                    if op ~= proto.OP_CONVERT then
+                    if op == proto.OP_VERIFY then
                         if a0 <u fmt.FILE_HEADER_SIZE then
                             err_code = fmt.ERR_TRUNCATED
                             goto .reply_err
+                        end
+                    elseif op == proto.OP_MERGE then
+                        if a0 <u fmt.FILE_HEADER_SIZE then
+                            err_code = fmt.ERR_TRUNCATED
+                            goto .reply_err
+                        end
+                    elseif op == proto.OP_CONVERT_SYSTEM then
+                        if idx == 1 then
+                            if a0 <u fmt.FILE_HEADER_SIZE then
+                                err_code = fmt.ERR_TRUNCATED
+                                goto .reply_err
+                            end
                         end
                     end
 
@@ -1302,6 +1656,16 @@ region text, exec, align=16
                     addr_stack @t1, frame.in_len
                     a2 = mem64[t1 + 0]
                     invoke handle_verify
+                elseif op == proto.OP_CONVERT_SYSTEM then
+                    a0 := ch_h
+                    addr_stack @a1, frame.req
+                    addr_stack @t0, frame.in_va
+                    a2 = mem64[t0 + 0]
+                    a4 = mem64[t0 + 8]
+                    addr_stack @t1, frame.in_len
+                    a3 = mem64[t1 + 0]
+                    a5 = mem64[t1 + 8]
+                    invoke handle_convert_system
                 else
                     a0 := ch_h
                     addr_stack @a1, frame.in_va

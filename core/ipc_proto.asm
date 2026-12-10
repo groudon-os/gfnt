@@ -28,18 +28,19 @@ MAX_INPUT_BYTES     = 16777216              // 16 MiB per attached input VmObj
 OP_CONVERT          = 1                     // Convert attached RO in_vmo (TTF/OTF/WOFF1) -> sealed RO out_vmo (GFNT v2)
 OP_VERIFY           = 2                     // Verify attached RO in_vmo (GFNT v2) -> face_count & crc32c
 OP_MERGE            = 3                     // Merge attached RO in_vmo[0..handle_count-1] -> sealed RO out_vmo
+OP_CONVERT_SYSTEM   = 4                     // Convert/verify handle 0 + synthesize 5-face system pack with default handle 1 -> sealed RO out_vmo
 
 // ---- Frozen 48-Byte Request Payload (align 8) ----
 struct GfntRequest, layout=c
     magic:      u32                         // +0x00  GFNT_MAGIC ("GFNT")
-    op:         u16                         // +0x04  OP_CONVERT / OP_VERIFY / OP_MERGE
+    op:         u16                         // +0x04  OP_CONVERT / OP_VERIFY / OP_MERGE / OP_CONVERT_SYSTEM
     role:       u8                          // +0x06  format.ROLE_* or 0xFF (auto-detect)
     slant:      u8                          // +0x07  format.SLANT_* or 0xFF (auto-detect)
     weight:     u16                         // +0x08  100..900 or 0 (auto-detect)
     repertoire: u16                         // +0x0A  0 = REP_ALL, 1 = REP_SYSTEM_UI
     flags:      u32                         // +0x0C  reserved (must be 0)
     in_len0:    u64                         // +0x10  byte length of input handle 0
-    in_len1:    u64                         // +0x18  byte length of input handle 1 (OP_MERGE)
+    in_len1:    u64                         // +0x18  byte length of input handle 1 (OP_MERGE / OP_CONVERT_SYSTEM)
     in_len2:    u64                         // +0x20  byte length of input handle 2 (OP_MERGE)
     in_len3:    u64                         // +0x28  byte length of input handle 3 (OP_MERGE)
 end

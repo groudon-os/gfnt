@@ -55,6 +55,19 @@ export struct MergeParams
 end
 const assert(sizeof(MergeParams) == 40)
 
+export struct SystemPackParams
+    custom_data:  *const u8
+    custom_len:   u64
+    default_data: *const u8
+    default_len:  u64
+    dst:          *u8
+    dst_cap:      u64
+    out_bytes:    u64
+    role_hint:    u8
+    _pad:         [7]u8
+end
+const assert(sizeof(SystemPackParams) == 64)
+
 struct ScratchArena
     base: *u8
     cur:  u64
@@ -1529,6 +1542,264 @@ region text
         hdr.magic = fmt.GFNT_MAGIC
         hdr.version = fmt.GFNT_VERSION
         hdr.face_count = total_faces as u16
+        hdr.flags = fmt.PACK_FLAG_HAS_CRC
+        hdr.total_bytes = cur as u32
+        hdr.crc32c = 0
+        hdr.face_dir_off = fmt.FILE_HEADER_SIZE as u32
+        hdr.strings_off = strings_off as u32
+        hdr.strings_len = strings_len as u32
+        hdr.reserved[0] = 0
+        hdr.reserved[1] = 0
+        hdr.reserved[2] = 0
+        hdr.reserved[3] = 0
+
+        hdr.crc32c = fmt.compute_pack_crc32c(dst as *const u8, cur)
+
+        local final_st: u64 = fmt.verify_pack(dst as *const u8, cur)
+        if final_st ~= fmt.OK then
+            return final_st
+        end
+
+        params.out_bytes = cur
+        return fmt.OK
+    end
+
+    // ========================================================================
+    // Canonical 5-Face System Pack Synthesizer (Slots 0..3 Sans, Slot 4 Mono)
+    // ========================================================================
+
+    // filter_mode: 0 = any face, 1 = non-monospace faces, 2 = monospace faces
+    function pick_best_face_in_pack(pack: *const u8, target_weight: u16, filter_mode: u32): (u64, bool)
+        local fc: u64 = read_u16_le(pack, 6) as u64
+        local found: bool = false
+        local best_idx: u64 = 0
+        local best_score: u32 = 0xFFFF_FFFF
+
+        local i: u64 = 0
+        while i < fc do
+            local dir_off: u64 = fmt.FILE_HEADER_SIZE + i * fmt.FACE_DIR_SIZE
+            local role: u8 = pack[dir_off + 8]
+            local slant: u8 = pack[dir_off + 9]
+            local weight: u16 = read_u16_le(pack, dir_off + 10)
+            local flags: u32 = read_u32_le(pack, dir_off + 12)
+            local is_mono: bool = (role == fmt.ROLE_MONO) or ((flags & fmt.FACE_FLAG_MONOSPACE) ~= 0)
+
+            local match_ok: bool = true
+            if filter_mode == 1 and is_mono then
+                match_ok = false
+            elseif filter_mode == 2 and not is_mono then
+                match_ok = false
+            end
+
+            if match_ok then
+                local score: u32 = abs_i32((weight as i32) - (target_weight as i32)) as u32
+                if slant ~= fmt.SLANT_UPRIGHT then
+                    score += 10000
+                end
+                if not found or score < best_score then
+                    found = true
+                    best_idx = i
+                    best_score = score
+                end
+            end
+            i += 1
+        end
+        return best_idx, found
+    end
+
+    export function synthesize_system_pack(params: *SystemPackParams): u64
+        if params == nil or params.custom_data == nil or params.default_data == nil or params.dst == nil then
+            return fmt.ERR_INVALID_ARG
+        end
+        params.out_bytes = 0
+        if params.role_hint ~= ROLE_AUTO and params.role_hint > fmt.ROLE_MAX then
+            return fmt.ERR_INVALID_ARG
+        end
+
+        local vst_c: u64 = fmt.verify_pack(params.custom_data, params.custom_len)
+        if vst_c ~= fmt.OK then
+            return vst_c
+        end
+        local vst_d: u64 = fmt.verify_pack(params.default_data, params.default_len)
+        if vst_d ~= fmt.OK then
+            return vst_d
+        end
+
+        local def_fc: u64 = read_u16_le(params.default_data, 6) as u64
+        if def_fc < 5 then
+            return fmt.ERR_BAD_FACE_COUNT
+        end
+
+        local target_w: [5]u16
+        target_w[0] = 400
+        target_w[1] = 500
+        target_w[2] = 600
+        target_w[3] = 700
+        target_w[4] = 400
+
+        local src_is_custom: [5]u8
+        local src_face: [5]u64
+
+        if params.role_hint == fmt.ROLE_MONO then
+            local s: u64 = 0
+            while s < 4 do
+                src_is_custom[s] = 0
+                src_face[s] = s
+                s += 1
+            end
+            local m_idx, m_ok = pick_best_face_in_pack(params.custom_data, 400, 2)
+            if not m_ok then
+                local a_idx, a_ok = pick_best_face_in_pack(params.custom_data, 400, 0)
+                if not a_ok then
+                    return fmt.ERR_BAD_FACE_COUNT
+                end
+                m_idx = a_idx
+            end
+            src_is_custom[4] = 1
+            src_face[4] = m_idx
+        else
+            local s: u64 = 0
+            while s < 4 do
+                local s_idx, s_ok = pick_best_face_in_pack(params.custom_data, target_w[s], 1)
+                if not s_ok then
+                    local a_idx, a_ok = pick_best_face_in_pack(params.custom_data, target_w[s], 0)
+                    if not a_ok then
+                        return fmt.ERR_BAD_FACE_COUNT
+                    end
+                    s_idx = a_idx
+                end
+                src_is_custom[s] = 1
+                src_face[s] = s_idx
+                s += 1
+            end
+            local m_idx, m_ok = pick_best_face_in_pack(params.custom_data, 400, 2)
+            if m_ok then
+                src_is_custom[4] = 1
+                src_face[4] = m_idx
+            else
+                src_is_custom[4] = 0
+                src_face[4] = 4
+            end
+        end
+
+        local dst: *u8 = params.dst
+        local dcap: u64 = params.dst_cap
+        local strings_off: u64 = fmt.FILE_HEADER_SIZE + 5 * fmt.FACE_DIR_SIZE
+        if strings_off > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+        zero_bytes(dst, strings_off)
+
+        local max_str_cap: u64 = fmt.MAX_STRINGS_LEN as u64
+        if (dcap - strings_off) < max_str_cap then
+            max_str_cap = dcap - strings_off
+        end
+        local str_dst: *u8 = ((dst as usize) + (strings_off as usize)) as *u8
+        local strings_len: u64 = 0
+
+        local fam_offs: [5]u32
+        local sty_offs: [5]u32
+        local lic_offs: [5]u32
+
+        local si: u64 = 0
+        while si < 5 do
+            local spack: *const u8 = params.default_data
+            if src_is_custom[si] ~= 0 then
+                spack = params.custom_data
+            end
+            local sfi: u64 = src_face[si]
+            local in_str_off: u64 = read_u32_le(spack, 24) as u64
+            local in_str_ptr: *const u8 = ((spack as usize) + (in_str_off as usize)) as *const u8
+            local dir_off: u64 = fmt.FILE_HEADER_SIZE + sfi * fmt.FACE_DIR_SIZE
+            local in_face_off: u64 = read_u32_le(spack, dir_off) as u64
+            local in_fh: *const fmt.FaceHeader = ((spack as usize) + (in_face_off as usize)) as *const fmt.FaceHeader
+
+            local fo, ok1 = find_or_append_string(
+                str_dst, &strings_len, max_str_cap,
+                ((in_str_ptr as usize) + (in_fh.family_off as usize)) as *const u8,
+                in_fh.family_len as u64
+            )
+            if not ok1 then return fmt.ERR_BAD_STRINGS end
+            local so, ok2 = find_or_append_string(
+                str_dst, &strings_len, max_str_cap,
+                ((in_str_ptr as usize) + (in_fh.style_off as usize)) as *const u8,
+                in_fh.style_len as u64
+            )
+            if not ok2 then return fmt.ERR_BAD_STRINGS end
+            local lo, ok3 = find_or_append_string(
+                str_dst, &strings_len, max_str_cap,
+                ((in_str_ptr as usize) + (in_fh.license_off as usize)) as *const u8,
+                in_fh.license_len as u64
+            )
+            if not ok3 then return fmt.ERR_BAD_STRINGS end
+
+            fam_offs[si] = fo
+            sty_offs[si] = so
+            lic_offs[si] = lo
+            si += 1
+        end
+
+        local cur: u64 = fmt.align_up_4(strings_off + strings_len)
+        if cur > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+        local pad_i: u64 = strings_off + strings_len
+        while pad_i < cur do
+            dst[pad_i] = 0
+            pad_i += 1
+        end
+
+        si = 0
+        while si < 5 do
+            local spack: *const u8 = params.default_data
+            if src_is_custom[si] ~= 0 then
+                spack = params.custom_data
+            end
+            local sfi: u64 = src_face[si]
+            local in_dir_off: u64 = fmt.FILE_HEADER_SIZE + sfi * fmt.FACE_DIR_SIZE
+            local in_face_off: u64 = read_u32_le(spack, in_dir_off) as u64
+            local in_face_len: u64 = read_u32_le(spack, in_dir_off + 4) as u64
+            local padded_len: u64 = fmt.align_up_4(in_face_len)
+
+            if cur > dcap or padded_len > (dcap - cur) then
+                return fmt.ERR_BUFFER_TOO_SMALL
+            end
+            local dst_face: *u8 = ((dst as usize) + (cur as usize)) as *u8
+            local src_face_ptr: *const u8 = ((spack as usize) + (in_face_off as usize)) as *const u8
+            copy_bytes(dst_face, src_face_ptr, in_face_len)
+            local p: u64 = in_face_len
+            while p < padded_len do
+                dst_face[p] = 0
+                p += 1
+            end
+
+            local out_fh: *fmt.FaceHeader = dst_face as *fmt.FaceHeader
+            out_fh.family_off = fam_offs[si]
+            out_fh.style_off = sty_offs[si]
+            out_fh.license_off = lic_offs[si]
+            out_fh.weight = target_w[si]
+            if si == 4 then
+                out_fh.role = fmt.ROLE_MONO
+            else
+                out_fh.role = fmt.ROLE_SANS
+            end
+
+            local out_fde: *fmt.FaceDirEntry = ((dst as usize) + ((fmt.FILE_HEADER_SIZE + si * fmt.FACE_DIR_SIZE) as usize)) as *fmt.FaceDirEntry
+            out_fde.face_off = cur as u32
+            out_fde.face_len = padded_len as u32
+            out_fde.role = out_fh.role
+            out_fde.slant = out_fh.slant
+            out_fde.weight = out_fh.weight
+            out_fde.flags = out_fh.flags as u32
+
+            cur += padded_len
+            si += 1
+        end
+
+        local hdr: *fmt.FileHeader = dst as *fmt.FileHeader
+        hdr.magic = fmt.GFNT_MAGIC
+        hdr.version = fmt.GFNT_VERSION
+        hdr.face_count = 5
         hdr.flags = fmt.PACK_FLAG_HAS_CRC
         hdr.total_bytes = cur as u32
         hdr.crc32c = 0
