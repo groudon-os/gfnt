@@ -1,0 +1,1072 @@
+// user/gfnt/core/cff.hydro — Freestanding Dual-Arch OpenType CFF (Type 2 CharString) Parser
+// Converts CFF cubic Bézier outlines into GFNT quadratic Bézier contours (pure integer, <= 0.5 fu error).
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/gfnt/core/cff.hydro -o user/gfnt/core/cff.asm
+
+import "user/gfnt/core/format.hydro" as fmt
+
+const CFF_MAX_STACK: u32      = 48
+const CFF_MAX_CALL_DEPTH: u32 = 16
+const CFF_MAX_SUBDIV: u32     = 6
+const CFF_MAX_OPS: u32        = 32768 // fuel cap against hostile/looping CharStrings
+
+// Threshold for cubic->quadratic single-segment error <= 0.5 fu in Q4 fixed point:
+// err^2 = (Dx^2 + Dy^2) / 432 <= (0.5)^2  <=>  Dx_fu^2 + Dy_fu^2 <= 108
+// In Q4 (scale 16, squared 256): 108 * 256 = 27648.
+const CUBIC_ERR_Q4_SQ: i64    = 27648
+
+export struct CffIndex
+    offsets_off: u64
+    data_base:   u64
+    end_off:     u64
+    count:       u32
+    off_size:    u8
+    _pad:        [3]u8
+end
+const assert(sizeof(CffIndex) == 32)
+
+export struct CffFont
+    data:          *const u8
+    len:           u64
+    charstrings:   CffIndex
+    gsubrs:        CffIndex
+    lsubrs:        CffIndex
+    default_width: i32
+    nominal_width: i32
+    has_lsubrs:    u32
+    valid:         u32
+end
+const assert(sizeof(CffFont) == 128)
+
+struct CallFrame
+    pos: u64
+    end_pos: u64
+end
+
+struct CubicDelta
+    dx1: i64
+    dy1: i64
+    dx2: i64
+    dy2: i64
+    dx3: i64
+    dy3: i64
+end
+
+struct CubicSeg
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+    x2: i64
+    y2: i64
+    x3: i64
+    y3: i64
+    depth: u32
+    _pad:  u32
+end
+
+struct CharStringVm
+    cff:           *const CffFont
+    points:        *fmt.OutlinePoint
+    contour_lens:  *u16
+    contour_count: u32
+    total_points:  u32
+    cur_start_pt:  u32
+    contour_open:  u32
+    cur_x:         i64 // Q16.16
+    cur_y:         i64 // Q16.16
+    start_x:       i64 // Q16.16
+    start_y:       i64 // Q16.16
+    n_stems:       u32
+    got_width:     u32
+    overflowed:    u32
+    sp:            u32
+    stack:         [48]i64
+    call_depth:    u32
+    _pad0:         u32
+    calls:         [16]CallFrame
+end
+
+region text
+
+    // ========================================================================
+    // Big-Endian Safe Readers
+    // ========================================================================
+
+    function read_u16_be(data: *const u8, off: u64): u16
+        local b0: u32 = data[off] as u32
+        local b1: u32 = data[off + 1] as u32
+        return ((b0 << 8) | b1) as u16
+    end
+
+    function read_i16_be(data: *const u8, off: u64): i16
+        return read_u16_be(data, off) as i16
+    end
+
+    function read_u32_be(data: *const u8, off: u64): u32
+        local b0: u32 = data[off] as u32
+        local b1: u32 = data[off + 1] as u32
+        local b2: u32 = data[off + 2] as u32
+        local b3: u32 = data[off + 3] as u32
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    end
+
+    function read_off_be(data: *const u8, off: u64, off_size: u8): u64
+        local val: u64 = 0
+        local i: u64 = 0
+        while i < (off_size as u64) do
+            val = (val << 8) | (data[off + i] as u64)
+            i += 1
+        end
+        return val
+    end
+
+    function subr_bias(count: u32): i32
+        if count < 1240 then
+            return 107
+        elseif count < 33900 then
+            return 1131
+        end
+        return 32768
+    end
+
+    // ========================================================================
+    // CFF INDEX Parsing & Bounds-Checked Item Lookup
+    // ========================================================================
+
+    function parse_index(data: *const u8, len: u64, start_off: u64, out: *CffIndex): u64
+        out.offsets_off = 0
+        out.data_base = 0
+        out.end_off = 0
+        out.count = 0
+        out.off_size = 0
+
+        if start_off > len or (len - start_off) < 2 then
+            return fmt.ERR_BAD_CFF
+        end
+        local count: u32 = read_u16_be(data, start_off) as u32
+        if count == 0 then
+            out.end_off = start_off + 2
+            return fmt.OK
+        end
+        if (len - start_off) < 3 then
+            return fmt.ERR_BAD_CFF
+        end
+        local off_size: u8 = data[start_off + 2]
+        if off_size < 1 or off_size > 4 then
+            return fmt.ERR_BAD_CFF
+        end
+        local offsets_bytes: u64 = ((count as u64) + 1) * (off_size as u64)
+        if offsets_bytes > (len - start_off - 3) then
+            return fmt.ERR_BAD_CFF
+        end
+
+        local offsets_off: u64 = start_off + 3
+        local first_off: u64 = read_off_be(data, offsets_off, off_size)
+        local last_off: u64 = read_off_be(data, offsets_off + (count as u64) * (off_size as u64), off_size)
+        if first_off ~= 1 or last_off < 1 then
+            return fmt.ERR_BAD_CFF
+        end
+
+        local data_start: u64 = offsets_off + offsets_bytes
+        local data_len: u64 = last_off - 1
+        if data_len > (len - data_start) then
+            return fmt.ERR_BAD_CFF
+        end
+
+        out.offsets_off = offsets_off
+        out.data_base = data_start - 1
+        out.end_off = data_start + data_len
+        out.count = count
+        out.off_size = off_size
+        return fmt.OK
+    end
+
+    // Returns (item_off, item_len); item_len == 0 and item_off == 0 on invalid index
+    function index_get(data: *const u8, len: u64, idx: *const CffIndex, i: u32): (u64, u64)
+        if i >= idx.count or idx.off_size == 0 then
+            return 0, 0
+        end
+        local osz: u64 = idx.off_size as u64
+        local o0: u64 = read_off_be(data, idx.offsets_off + (i as u64) * osz, idx.off_size)
+        local o1: u64 = read_off_be(data, idx.offsets_off + ((i as u64) + 1) * osz, idx.off_size)
+        if o0 < 1 or o1 < o0 then
+            return 0, 0
+        end
+        local abs_start: u64 = idx.data_base + o0
+        local abs_end: u64 = idx.data_base + o1
+        if abs_end > len or abs_start > abs_end then
+            return 0, 0
+        end
+        return abs_start, abs_end - abs_start
+    end
+
+    // ========================================================================
+    // CFF Top DICT & Private DICT Parsing
+    // ========================================================================
+
+    // Parse a DICT operand at pos; returns (next_pos, value, ok) -> encoded via out_val pointer
+    function read_dict_operand(data: *const u8, pos: u64, end_pos: u64, out_val: *i64): (u64, bool)
+        if pos >= end_pos then
+            return pos, false
+        end
+        local b0: u32 = data[pos] as u32
+        if b0 >= 32 and b0 <= 246 then
+            out_val.* = (b0 as i64) - 139
+            return pos + 1, true
+        elseif b0 >= 247 and b0 <= 250 then
+            if (pos + 2) > end_pos then
+                return pos, false
+            end
+            local b1: i64 = data[pos + 1] as i64
+            out_val.* = ((b0 as i64) - 247) * 256 + b1 + 108
+            return pos + 2, true
+        elseif b0 >= 251 and b0 <= 254 then
+            if (pos + 2) > end_pos then
+                return pos, false
+            end
+            local b1: i64 = data[pos + 1] as i64
+            out_val.* = -((b0 as i64) - 251) * 256 - b1 - 108
+            return pos + 2, true
+        elseif b0 == 28 then
+            if (pos + 3) > end_pos then
+                return pos, false
+            end
+            out_val.* = read_i16_be(data, pos + 1) as i64
+            return pos + 3, true
+        elseif b0 == 29 then
+            if (pos + 5) > end_pos then
+                return pos, false
+            end
+            out_val.* = (read_u32_be(data, pos + 1) as i32) as i64
+            return pos + 5, true
+        elseif b0 == 30 then
+            // BCD real number: consume bytes until nibble 0xF is encountered
+            local p: u64 = pos + 1
+            while p < end_pos do
+                local b: u8 = data[p]
+                p += 1
+                if ((b >> 4) == 0xF) or ((b & 0xF) == 0xF) then
+                    out_val.* = 0
+                    return p, true
+                end
+            end
+            return pos, false
+        end
+        return pos, false
+    end
+
+    export function parse_cff_font(data: *const u8, len: u64, out: *CffFont): u64
+        out.data = data
+        out.len = len
+        out.default_width = 0
+        out.nominal_width = 0
+        out.has_lsubrs = 0
+        out.valid = 0
+
+        if data == nil or len < 4 then
+            return fmt.ERR_BAD_CFF
+        end
+        local major: u8 = data[0]
+        local hdr_size: u64 = data[2] as u64
+        if major ~= 1 or hdr_size < 4 or hdr_size > len then
+            return fmt.ERR_BAD_CFF
+        end
+
+        local name_idx: CffIndex
+        local st: u64 = parse_index(data, len, hdr_size, &name_idx)
+        if st ~= fmt.OK or name_idx.count == 0 then
+            return fmt.ERR_BAD_CFF
+        end
+
+        local top_idx: CffIndex
+        st = parse_index(data, len, name_idx.end_off, &top_idx)
+        if st ~= fmt.OK or top_idx.count == 0 then
+            return fmt.ERR_BAD_CFF
+        end
+
+        local str_idx: CffIndex
+        st = parse_index(data, len, top_idx.end_off, &str_idx)
+        if st ~= fmt.OK then
+            return fmt.ERR_BAD_CFF
+        end
+
+        st = parse_index(data, len, str_idx.end_off, &out.gsubrs)
+        if st ~= fmt.OK then
+            return fmt.ERR_BAD_CFF
+        end
+
+        // Parse Top DICT 0
+        local td_off, td_len = index_get(data, len, &top_idx, 0)
+        if td_len == 0 then
+            return fmt.ERR_BAD_CFF
+        end
+
+        local cs_off: i64 = -1
+        local priv_size: i64 = 0
+        local priv_off: i64 = 0
+        local is_cid: bool = false
+
+        local ops: [48]i64
+        local nops: u32 = 0
+        local pos: u64 = td_off
+        local end_pos: u64 = td_off + td_len
+        while pos < end_pos do
+            local b0: u32 = data[pos] as u32
+            if b0 >= 28 then
+                local v: i64 = 0
+                local next_p, ok = read_dict_operand(data, pos, end_pos, &v)
+                if not ok then
+                    return fmt.ERR_BAD_CFF
+                end
+                if nops < CFF_MAX_STACK then
+                    ops[nops as u64] = v
+                    nops += 1
+                end
+                pos = next_p
+            elseif b0 == 12 then
+                if (pos + 2) > end_pos then
+                    return fmt.ERR_BAD_CFF
+                end
+                local esc: u32 = data[pos + 1] as u32
+                pos += 2
+                if esc == 30 then
+                    is_cid = true
+                end
+                nops = 0
+            else
+                pos += 1
+                if b0 == 17 and nops >= 1 then
+                    cs_off = ops[0]
+                elseif b0 == 18 and nops >= 2 then
+                    priv_size = ops[0]
+                    priv_off = ops[1]
+                end
+                nops = 0
+            end
+        end
+
+        if is_cid then
+            return fmt.ERR_UNSUPPORTED_FORMAT
+        end
+        if cs_off < 0 or (cs_off as u64) >= len then
+            return fmt.ERR_BAD_CFF
+        end
+
+        st = parse_index(data, len, cs_off as u64, &out.charstrings)
+        if st ~= fmt.OK or out.charstrings.count == 0 then
+            return fmt.ERR_BAD_CFF
+        end
+
+        // Parse Private DICT if present
+        if priv_size > 0 and priv_off > 0 then
+            local p_off: u64 = priv_off as u64
+            local p_sz: u64 = priv_size as u64
+            if p_off <= len and p_sz <= (len - p_off) then
+                local subrs_rel: i64 = 0
+                nops = 0
+                pos = p_off
+                end_pos = p_off + p_sz
+                while pos < end_pos do
+                    local b0: u32 = data[pos] as u32
+                    if b0 >= 28 then
+                        local v: i64 = 0
+                        local next_p, ok = read_dict_operand(data, pos, end_pos, &v)
+                        if not ok then
+                            return fmt.ERR_BAD_CFF
+                        end
+                        if nops < CFF_MAX_STACK then
+                            ops[nops as u64] = v
+                            nops += 1
+                        end
+                        pos = next_p
+                    elseif b0 == 12 then
+                        if (pos + 2) > end_pos then
+                            return fmt.ERR_BAD_CFF
+                        end
+                        pos += 2
+                        nops = 0
+                    else
+                        pos += 1
+                        if b0 == 19 and nops >= 1 then
+                            subrs_rel = ops[0]
+                        elseif b0 == 20 and nops >= 1 then
+                            out.default_width = ops[0] as i32
+                        elseif b0 == 21 and nops >= 1 then
+                            out.nominal_width = ops[0] as i32
+                        end
+                        nops = 0
+                    end
+                end
+
+                if subrs_rel > 0 then
+                    local ls_off: u64 = p_off + (subrs_rel as u64)
+                    if ls_off < len then
+                        st = parse_index(data, len, ls_off, &out.lsubrs)
+                        if st == fmt.OK then
+                            out.has_lsubrs = 1
+                        end
+                    end
+                end
+            end
+        end
+
+        out.valid = 1
+        return fmt.OK
+    end
+
+    // ========================================================================
+    // Contour & Pure-Integer Cubic -> Quadratic Bézier Emission
+    // ========================================================================
+
+    function q16_to_i16(v: i64): i16
+        local r: i64 = (v + 32768) >> 16
+        if r < -32767 then
+            r = -32767
+        elseif r > 32767 then
+            r = 32767
+        end
+        return r as i16
+    end
+
+    function q4_to_i16(v: i64): i16
+        local r: i64 = (v + 8) >> 4
+        if r < -32767 then
+            r = -32767
+        elseif r > 32767 then
+            r = 32767
+        end
+        return r as i16
+    end
+
+    function emit_point(vm: *CharStringVm, x: i16, y: i16, on_curve: u8)
+        if vm.total_points >= fmt.MAX_POINTS then
+            vm.overflowed = 1
+            return
+        end
+        // Skip duplicate consecutive on-curve point
+        if on_curve == 1 and vm.total_points > vm.cur_start_pt then
+            local prev: *const fmt.OutlinePoint = &vm.points[(vm.total_points - 1) as u64]
+            if prev.on_curve == 1 and prev.x == x and prev.y == y then
+                return
+            end
+        end
+        local pt: *fmt.OutlinePoint = &vm.points[vm.total_points as u64]
+        pt.x = x
+        pt.y = y
+        pt.on_curve = on_curve
+        pt.flags = 0
+        vm.total_points += 1
+    end
+
+    function close_contour(vm: *CharStringVm)
+        if vm.contour_open == 0 then
+            return
+        end
+        vm.contour_open = 0
+
+        local start: u32 = vm.cur_start_pt
+        local count: u32 = vm.total_points - start
+        // Drop redundant closing point if identical to contour start (both on-curve)
+        if count >= 2 then
+            local p0: *const fmt.OutlinePoint = &vm.points[start as u64]
+            local pl: *const fmt.OutlinePoint = &vm.points[(vm.total_points - 1) as u64]
+            if p0.on_curve == 1 and pl.on_curve == 1 and p0.x == pl.x and p0.y == pl.y then
+                vm.total_points -= 1
+                count -= 1
+            end
+        end
+
+        if count < 3 or vm.contour_count >= fmt.MAX_CONTOURS then
+            // Discard degenerate < 3 point contour or overflow
+            vm.total_points = start
+            return
+        end
+
+        // Reverse contour points so CFF CCW outer contours match TrueType CW winding
+        local lo: u32 = start
+        local hi: u32 = vm.total_points - 1
+        while lo < hi do
+            local tx: i16 = vm.points[lo as u64].x
+            local ty: i16 = vm.points[lo as u64].y
+            local toc: u8 = vm.points[lo as u64].on_curve
+            vm.points[lo as u64].x = vm.points[hi as u64].x
+            vm.points[lo as u64].y = vm.points[hi as u64].y
+            vm.points[lo as u64].on_curve = vm.points[hi as u64].on_curve
+            vm.points[hi as u64].x = tx
+            vm.points[hi as u64].y = ty
+            vm.points[hi as u64].on_curve = toc
+            lo += 1
+            hi -= 1
+        end
+
+        vm.contour_lens[vm.contour_count as u64] = count as u16
+        vm.contour_count += 1
+    end
+
+    function move_to(vm: *CharStringVm, dx: i64, dy: i64)
+        close_contour(vm)
+        vm.cur_x += dx
+        vm.cur_y += dy
+        vm.start_x = vm.cur_x
+        vm.start_y = vm.cur_y
+        vm.cur_start_pt = vm.total_points
+        vm.contour_open = 1
+        emit_point(vm, q16_to_i16(vm.cur_x), q16_to_i16(vm.cur_y), 1)
+    end
+
+    function line_to(vm: *CharStringVm, dx: i64, dy: i64)
+        if vm.contour_open == 0 then
+            move_to(vm, 0, 0)
+        end
+        vm.cur_x += dx
+        vm.cur_y += dy
+        emit_point(vm, q16_to_i16(vm.cur_x), q16_to_i16(vm.cur_y), 1)
+    end
+
+    // Adaptive pure-integer cubic -> quadratic Bézier conversion (max deviation <= 0.5 fu)
+    function cubic_to(vm: *CharStringVm, d: *const CubicDelta)
+        if vm.contour_open == 0 then
+            move_to(vm, 0, 0)
+        end
+        local p0x: i64 = vm.cur_x
+        local p0y: i64 = vm.cur_y
+        local p1x: i64 = p0x + d.dx1
+        local p1y: i64 = p0y + d.dy1
+        local p2x: i64 = p1x + d.dx2
+        local p2y: i64 = p1y + d.dy2
+        local p3x: i64 = p2x + d.dx3
+        local p3y: i64 = p2y + d.dy3
+        vm.cur_x = p3x
+        vm.cur_y = p3y
+
+        // Convert to Q4 fixed point (1 fu = 16) for overflow-free subdivision & error check
+        local segs: [16]CubicSeg
+        segs[0].x0 = p0x >> 12
+        segs[0].y0 = p0y >> 12
+        segs[0].x1 = p1x >> 12
+        segs[0].y1 = p1y >> 12
+        segs[0].x2 = p2x >> 12
+        segs[0].y2 = p2y >> 12
+        segs[0].x3 = p3x >> 12
+        segs[0].y3 = p3y >> 12
+        segs[0].depth = 0
+        local top: u32 = 1
+
+        while top > 0 do
+            top -= 1
+            local x0: i64 = segs[top as u64].x0
+            local y0: i64 = segs[top as u64].y0
+            local x1: i64 = segs[top as u64].x1
+            local y1: i64 = segs[top as u64].y1
+            local x2: i64 = segs[top as u64].x2
+            local y2: i64 = segs[top as u64].y2
+            local x3: i64 = segs[top as u64].x3
+            local y3: i64 = segs[top as u64].y3
+            local depth: u32 = segs[top as u64].depth
+
+            // Exact midpoint quadratic error vector D = P3 - 3*P2 + 3*P1 - P0
+            local err_x: i64 = x3 - 3 * x2 + 3 * x1 - x0
+            local err_y: i64 = y3 - 3 * y2 + 3 * y1 - y0
+            local err_sq: i64 = err_x * err_x + err_y * err_y
+
+            // Also stop subdividing if stack or point budget is tight
+            if err_sq <= CUBIC_ERR_Q4_SQ or depth >= CFF_MAX_SUBDIV or (top + 2) > 16 or (vm.total_points + 8) >= fmt.MAX_POINTS then
+                // Midpoint quadratic control point Q = (3*(P1 + P2) - (P0 + P3)) / 4
+                local qx: i64 = (3 * (x1 + x2) - (x0 + x3) + 2) >> 2
+                local qy: i64 = (3 * (y1 + y2) - (y0 + y3) + 2) >> 2
+                emit_point(vm, q4_to_i16(qx), q4_to_i16(qy), 0)
+                emit_point(vm, q4_to_i16(x3), q4_to_i16(y3), 1)
+            else
+                // Exact De Casteljau split at t = 0.5
+                local m01x: i64 = (x0 + x1) >> 1
+                local m01y: i64 = (y0 + y1) >> 1
+                local m12x: i64 = (x1 + x2) >> 1
+                local m12y: i64 = (y1 + y2) >> 1
+                local m23x: i64 = (x2 + x3) >> 1
+                local m23y: i64 = (y2 + y3) >> 1
+
+                local m012x: i64 = (m01x + m12x) >> 1
+                local m012y: i64 = (m01y + m12y) >> 1
+                local m123x: i64 = (m12x + m23x) >> 1
+                local m123y: i64 = (m12y + m23y) >> 1
+
+                local midx: i64 = (m012x + m123x) >> 1
+                local midy: i64 = (m012y + m123y) >> 1
+
+                // Push right half first so left half is emitted first
+                segs[top as u64].x0 = midx
+                segs[top as u64].y0 = midy
+                segs[top as u64].x1 = m123x
+                segs[top as u64].y1 = m123y
+                segs[top as u64].x2 = m23x
+                segs[top as u64].y2 = m23y
+                segs[top as u64].x3 = x3
+                segs[top as u64].y3 = y3
+                segs[top as u64].depth = depth + 1
+                top += 1
+
+                segs[top as u64].x0 = x0
+                segs[top as u64].y0 = y0
+                segs[top as u64].x1 = m01x
+                segs[top as u64].y1 = m01y
+                segs[top as u64].x2 = m012x
+                segs[top as u64].y2 = m012y
+                segs[top as u64].x3 = midx
+                segs[top as u64].y3 = midy
+                segs[top as u64].depth = depth + 1
+                top += 1
+            end
+        end
+    end
+
+    // ========================================================================
+    // Type 2 CharString VM Helpers
+    // ========================================================================
+
+    function drop_bottom(vm: *CharStringVm)
+        if vm.sp == 0 then
+            return
+        end
+        local i: u32 = 1
+        while i < vm.sp do
+            vm.stack[(i - 1) as u64] = vm.stack[i as u64]
+            i += 1
+        end
+        vm.sp -= 1
+    end
+
+    function maybe_consume_width_odd(vm: *CharStringVm)
+        if vm.got_width == 0 then
+            vm.got_width = 1
+            if (vm.sp & 1) ~= 0 then
+                drop_bottom(vm)
+            end
+        end
+    end
+
+    function maybe_consume_width_even_gt1(vm: *CharStringVm)
+        if vm.got_width == 0 then
+            vm.got_width = 1
+            if vm.sp > 1 and (vm.sp & 1) == 0 then
+                drop_bottom(vm)
+            end
+        end
+    end
+
+    function abs_i64(v: i64): i64
+        if v < 0 then
+            return -v
+        end
+        return v
+    end
+
+    // ========================================================================
+    // Public CFF Glyph Outline Extractor
+    // out_counts[0] = contour_count, out_counts[1] = total_points
+    // ========================================================================
+
+    export function extract_glyph_outline(
+        cff: *const CffFont,
+        gid: u32,
+        points: *fmt.OutlinePoint,
+        contour_lens: *u16,
+        out_counts: *u32
+    ): u64
+        out_counts[0] = 0
+        out_counts[1] = 0
+
+        if cff == nil or cff.valid == 0 or gid >= cff.charstrings.count then
+            return fmt.ERR_BAD_CFF
+        end
+
+        local cs_off, cs_len = index_get(cff.data, cff.len, &cff.charstrings, gid)
+        if cs_len == 0 then
+            return fmt.OK
+        end
+
+        local vm: CharStringVm
+        vm.cff = cff
+        vm.points = points
+        vm.contour_lens = contour_lens
+        vm.contour_count = 0
+        vm.total_points = 0
+        vm.cur_start_pt = 0
+        vm.contour_open = 0
+        vm.cur_x = 0
+        vm.cur_y = 0
+        vm.start_x = 0
+        vm.start_y = 0
+        vm.n_stems = 0
+        vm.got_width = 0
+        vm.overflowed = 0
+        vm.sp = 0
+        vm.call_depth = 0
+
+        local data: *const u8 = cff.data
+        local pos: u64 = cs_off
+        local end_pos: u64 = cs_off + cs_len
+        local fuel: u32 = CFF_MAX_OPS
+        local hit_endchar: u32 = 0
+
+        while pos < end_pos and fuel > 0 do
+            fuel -= 1
+            local b0: u32 = data[pos] as u32
+            pos += 1
+
+            // Operand encodings
+            if b0 >= 32 and b0 <= 246 then
+                if vm.sp >= CFF_MAX_STACK then return fmt.ERR_BAD_CFF end
+                vm.stack[vm.sp as u64] = ((b0 as i64) - 139) << 16
+                vm.sp += 1
+            elseif b0 >= 247 and b0 <= 250 then
+                if pos >= end_pos or vm.sp >= CFF_MAX_STACK then return fmt.ERR_BAD_CFF end
+                local b1: i64 = data[pos] as i64
+                pos += 1
+                vm.stack[vm.sp as u64] = (((b0 as i64) - 247) * 256 + b1 + 108) << 16
+                vm.sp += 1
+            elseif b0 >= 251 and b0 <= 254 then
+                if pos >= end_pos or vm.sp >= CFF_MAX_STACK then return fmt.ERR_BAD_CFF end
+                local b1: i64 = data[pos] as i64
+                pos += 1
+                vm.stack[vm.sp as u64] = (-((b0 as i64) - 251) * 256 - b1 - 108) << 16
+                vm.sp += 1
+            elseif b0 == 28 then
+                if (pos + 2) > end_pos or vm.sp >= CFF_MAX_STACK then return fmt.ERR_BAD_CFF end
+                local v16: i64 = read_i16_be(data, pos) as i64
+                pos += 2
+                vm.stack[vm.sp as u64] = v16 << 16
+                vm.sp += 1
+            elseif b0 == 255 then
+                if (pos + 4) > end_pos or vm.sp >= CFF_MAX_STACK then return fmt.ERR_BAD_CFF end
+                local v32: i64 = (read_u32_be(data, pos) as i32) as i64
+                pos += 4
+                vm.stack[vm.sp as u64] = v32
+                vm.sp += 1
+            elseif b0 == 1 or b0 == 3 or b0 == 18 or b0 == 23 then
+                // hstem / vstem / hstemhm / vstemhm
+                maybe_consume_width_odd(&vm)
+                vm.n_stems += vm.sp >> 1
+                vm.sp = 0
+            elseif b0 == 19 or b0 == 20 then
+                // hintmask / cntrmask
+                maybe_consume_width_odd(&vm)
+                vm.n_stems += vm.sp >> 1
+                vm.sp = 0
+                local mask_bytes: u64 = ((vm.n_stems + 7) >> 3) as u64
+                if (pos + mask_bytes) > end_pos then
+                    return fmt.ERR_BAD_CFF
+                end
+                pos += mask_bytes
+            elseif b0 == 21 then
+                // rmoveto
+                maybe_consume_width_odd(&vm)
+                if vm.sp < 2 then return fmt.ERR_BAD_CFF end
+                move_to(&vm, vm.stack[0], vm.stack[1])
+                vm.sp = 0
+            elseif b0 == 22 then
+                // hmoveto
+                maybe_consume_width_even_gt1(&vm)
+                if vm.sp < 1 then return fmt.ERR_BAD_CFF end
+                move_to(&vm, vm.stack[0], 0)
+                vm.sp = 0
+            elseif b0 == 4 then
+                // vmoveto
+                maybe_consume_width_even_gt1(&vm)
+                if vm.sp < 1 then return fmt.ERR_BAD_CFF end
+                move_to(&vm, 0, vm.stack[0])
+                vm.sp = 0
+            elseif b0 == 5 then
+                // rlineto
+                local i: u32 = 0
+                while (i + 1) < vm.sp do
+                    line_to(&vm, vm.stack[i as u64], vm.stack[(i + 1) as u64])
+                    i += 2
+                end
+                vm.sp = 0
+            elseif b0 == 6 then
+                // hlineto
+                local horiz: bool = true
+                local i: u32 = 0
+                while i < vm.sp do
+                    if horiz then
+                        line_to(&vm, vm.stack[i as u64], 0)
+                    else
+                        line_to(&vm, 0, vm.stack[i as u64])
+                    end
+                    horiz = not horiz
+                    i += 1
+                end
+                vm.sp = 0
+            elseif b0 == 7 then
+                // vlineto
+                local horiz: bool = false
+                local i: u32 = 0
+                while i < vm.sp do
+                    if horiz then
+                        line_to(&vm, vm.stack[i as u64], 0)
+                    else
+                        line_to(&vm, 0, vm.stack[i as u64])
+                    end
+                    horiz = not horiz
+                    i += 1
+                end
+                vm.sp = 0
+            elseif b0 == 8 then
+                // rrcurveto
+                local i: u32 = 0
+                while (i + 5) < vm.sp do
+                    local cd: CubicDelta = {
+                        dx1 = vm.stack[i as u64], dy1 = vm.stack[(i + 1) as u64],
+                        dx2 = vm.stack[(i + 2) as u64], dy2 = vm.stack[(i + 3) as u64],
+                        dx3 = vm.stack[(i + 4) as u64], dy3 = vm.stack[(i + 5) as u64],
+                    }
+                    cubic_to(&vm, &cd)
+                    i += 6
+                end
+                vm.sp = 0
+            elseif b0 == 27 then
+                // hhcurveto: dy1? {dxa dxb dyb dxc}+
+                local i: u32 = 0
+                local dy1: i64 = 0
+                if (vm.sp & 3) == 1 then
+                    dy1 = vm.stack[0]
+                    i = 1
+                end
+                while (i + 3) < vm.sp do
+                    local cd: CubicDelta = {
+                        dx1 = vm.stack[i as u64], dy1 = dy1,
+                        dx2 = vm.stack[(i + 1) as u64], dy2 = vm.stack[(i + 2) as u64],
+                        dx3 = vm.stack[(i + 3) as u64], dy3 = 0,
+                    }
+                    cubic_to(&vm, &cd)
+                    dy1 = 0
+                    i += 4
+                end
+                vm.sp = 0
+            elseif b0 == 26 then
+                // vvcurveto: dx1? {dya dxb dyb dyc}+
+                local i: u32 = 0
+                local dx1: i64 = 0
+                if (vm.sp & 3) == 1 then
+                    dx1 = vm.stack[0]
+                    i = 1
+                end
+                while (i + 3) < vm.sp do
+                    local cd: CubicDelta = {
+                        dx1 = dx1, dy1 = vm.stack[i as u64],
+                        dx2 = vm.stack[(i + 1) as u64], dy2 = vm.stack[(i + 2) as u64],
+                        dx3 = 0, dy3 = vm.stack[(i + 3) as u64],
+                    }
+                    cubic_to(&vm, &cd)
+                    dx1 = 0
+                    i += 4
+                end
+                vm.sp = 0
+            elseif b0 == 31 or b0 == 30 then
+                // hvcurveto (31) / vhcurveto (30)
+                local horiz: bool = (b0 == 31)
+                local i: u32 = 0
+                while (i + 3) < vm.sp do
+                    local rem: u32 = vm.sp - i
+                    local extra: i64 = 0
+                    if rem == 5 then
+                        extra = vm.stack[(i + 4) as u64]
+                    end
+                    if horiz then
+                        local cd: CubicDelta = {
+                            dx1 = vm.stack[i as u64], dy1 = 0,
+                            dx2 = vm.stack[(i + 1) as u64], dy2 = vm.stack[(i + 2) as u64],
+                            dx3 = extra, dy3 = vm.stack[(i + 3) as u64],
+                        }
+                        cubic_to(&vm, &cd)
+                    else
+                        local cd: CubicDelta = {
+                            dx1 = 0, dy1 = vm.stack[i as u64],
+                            dx2 = vm.stack[(i + 1) as u64], dy2 = vm.stack[(i + 2) as u64],
+                            dx3 = vm.stack[(i + 3) as u64], dy3 = extra,
+                        }
+                        cubic_to(&vm, &cd)
+                    end
+                    if rem == 5 then
+                        i += 5
+                    else
+                        i += 4
+                    end
+                    horiz = not horiz
+                end
+                vm.sp = 0
+            elseif b0 == 24 then
+                // rcurveline
+                local i: u32 = 0
+                while (i + 7) < vm.sp do
+                    local cd: CubicDelta = {
+                        dx1 = vm.stack[i as u64], dy1 = vm.stack[(i + 1) as u64],
+                        dx2 = vm.stack[(i + 2) as u64], dy2 = vm.stack[(i + 3) as u64],
+                        dx3 = vm.stack[(i + 4) as u64], dy3 = vm.stack[(i + 5) as u64],
+                    }
+                    cubic_to(&vm, &cd)
+                    i += 6
+                end
+                if (i + 1) < vm.sp then
+                    line_to(&vm, vm.stack[i as u64], vm.stack[(i + 1) as u64])
+                end
+                vm.sp = 0
+            elseif b0 == 25 then
+                // rlinecurve
+                local i: u32 = 0
+                while (i + 7) < vm.sp do
+                    line_to(&vm, vm.stack[i as u64], vm.stack[(i + 1) as u64])
+                    i += 2
+                end
+                if (i + 5) < vm.sp then
+                    local cd: CubicDelta = {
+                        dx1 = vm.stack[i as u64], dy1 = vm.stack[(i + 1) as u64],
+                        dx2 = vm.stack[(i + 2) as u64], dy2 = vm.stack[(i + 3) as u64],
+                        dx3 = vm.stack[(i + 4) as u64], dy3 = vm.stack[(i + 5) as u64],
+                    }
+                    cubic_to(&vm, &cd)
+                end
+                vm.sp = 0
+            elseif b0 == 10 then
+                // callsubr
+                if vm.sp == 0 or cff.has_lsubrs == 0 or vm.call_depth >= CFF_MAX_CALL_DEPTH then
+                    return fmt.ERR_BAD_CFF
+                end
+                vm.sp -= 1
+                local idx_i: i32 = (vm.stack[vm.sp as u64] >> 16) as i32 + subr_bias(cff.lsubrs.count)
+                if idx_i < 0 or (idx_i as u32) >= cff.lsubrs.count then
+                    return fmt.ERR_BAD_CFF
+                end
+                local s_off, s_len = index_get(cff.data, cff.len, &cff.lsubrs, idx_i as u32)
+                if s_len == 0 then
+                    return fmt.ERR_BAD_CFF
+                end
+                vm.calls[vm.call_depth as u64].pos = pos
+                vm.calls[vm.call_depth as u64].end_pos = end_pos
+                vm.call_depth += 1
+                pos = s_off
+                end_pos = s_off + s_len
+            elseif b0 == 29 then
+                // callgsubr
+                if vm.sp == 0 or cff.gsubrs.count == 0 or vm.call_depth >= CFF_MAX_CALL_DEPTH then
+                    return fmt.ERR_BAD_CFF
+                end
+                vm.sp -= 1
+                local idx_i: i32 = (vm.stack[vm.sp as u64] >> 16) as i32 + subr_bias(cff.gsubrs.count)
+                if idx_i < 0 or (idx_i as u32) >= cff.gsubrs.count then
+                    return fmt.ERR_BAD_CFF
+                end
+                local s_off, s_len = index_get(cff.data, cff.len, &cff.gsubrs, idx_i as u32)
+                if s_len == 0 then
+                    return fmt.ERR_BAD_CFF
+                end
+                vm.calls[vm.call_depth as u64].pos = pos
+                vm.calls[vm.call_depth as u64].end_pos = end_pos
+                vm.call_depth += 1
+                pos = s_off
+                end_pos = s_off + s_len
+            elseif b0 == 11 then
+                // return
+                if vm.call_depth == 0 then
+                    break
+                end
+                vm.call_depth -= 1
+                pos = vm.calls[vm.call_depth as u64].pos
+                end_pos = vm.calls[vm.call_depth as u64].end_pos
+            elseif b0 == 14 then
+                // endchar
+                hit_endchar = 1
+                close_contour(&vm)
+                break
+            elseif b0 == 12 then
+                // Two-byte escape operators
+                if pos >= end_pos then return fmt.ERR_BAD_CFF end
+                local esc: u32 = data[pos] as u32
+                pos += 1
+                if esc == 34 and vm.sp >= 7 then
+                    // hflex
+                    local c1: CubicDelta = { dx1 = vm.stack[0], dy1 = 0, dx2 = vm.stack[1], dy2 = vm.stack[2], dx3 = vm.stack[3], dy3 = 0 }
+                    local c2: CubicDelta = { dx1 = vm.stack[4], dy1 = 0, dx2 = vm.stack[5], dy2 = -vm.stack[2], dx3 = vm.stack[6], dy3 = 0 }
+                    cubic_to(&vm, &c1)
+                    cubic_to(&vm, &c2)
+                    vm.sp = 0
+                elseif esc == 35 and vm.sp >= 13 then
+                    // flex
+                    local c1: CubicDelta = { dx1 = vm.stack[0], dy1 = vm.stack[1], dx2 = vm.stack[2], dy2 = vm.stack[3], dx3 = vm.stack[4], dy3 = vm.stack[5] }
+                    local c2: CubicDelta = { dx1 = vm.stack[6], dy1 = vm.stack[7], dx2 = vm.stack[8], dy2 = vm.stack[9], dx3 = vm.stack[10], dy3 = vm.stack[11] }
+                    cubic_to(&vm, &c1)
+                    cubic_to(&vm, &c2)
+                    vm.sp = 0
+                elseif esc == 36 and vm.sp >= 9 then
+                    // hflex1
+                    local dy_end: i64 = -(vm.stack[1] + vm.stack[3] + vm.stack[7])
+                    local c1: CubicDelta = { dx1 = vm.stack[0], dy1 = vm.stack[1], dx2 = vm.stack[2], dy2 = vm.stack[3], dx3 = vm.stack[4], dy3 = 0 }
+                    local c2: CubicDelta = { dx1 = vm.stack[5], dy1 = 0, dx2 = vm.stack[6], dy2 = vm.stack[7], dx3 = vm.stack[8], dy3 = dy_end }
+                    cubic_to(&vm, &c1)
+                    cubic_to(&vm, &c2)
+                    vm.sp = 0
+                elseif esc == 37 and vm.sp >= 11 then
+                    // flex1
+                    local dx_sum: i64 = vm.stack[0] + vm.stack[2] + vm.stack[4] + vm.stack[6] + vm.stack[8]
+                    local dy_sum: i64 = vm.stack[1] + vm.stack[3] + vm.stack[5] + vm.stack[7] + vm.stack[9]
+                    local dx6: i64 = 0
+                    local dy6: i64 = 0
+                    if abs_i64(dx_sum) > abs_i64(dy_sum) then
+                        dx6 = vm.stack[10]
+                        dy6 = -dy_sum
+                    else
+                        dx6 = -dx_sum
+                        dy6 = vm.stack[10]
+                    end
+                    local c1: CubicDelta = { dx1 = vm.stack[0], dy1 = vm.stack[1], dx2 = vm.stack[2], dy2 = vm.stack[3], dx3 = vm.stack[4], dy3 = vm.stack[5] }
+                    local c2: CubicDelta = { dx1 = vm.stack[6], dy1 = vm.stack[7], dx2 = vm.stack[8], dy2 = vm.stack[9], dx3 = dx6, dy3 = dy6 }
+                    cubic_to(&vm, &c1)
+                    cubic_to(&vm, &c2)
+                    vm.sp = 0
+                elseif esc == 9 and vm.sp >= 1 then
+                    // abs
+                    vm.stack[(vm.sp - 1) as u64] = abs_i64(vm.stack[(vm.sp - 1) as u64])
+                elseif esc == 14 and vm.sp >= 1 then
+                    // neg
+                    vm.stack[(vm.sp - 1) as u64] = -vm.stack[(vm.sp - 1) as u64]
+                elseif esc == 10 and vm.sp >= 2 then
+                    // add
+                    vm.stack[(vm.sp - 2) as u64] += vm.stack[(vm.sp - 1) as u64]
+                    vm.sp -= 1
+                elseif esc == 11 and vm.sp >= 2 then
+                    // sub
+                    vm.stack[(vm.sp - 2) as u64] -= vm.stack[(vm.sp - 1) as u64]
+                    vm.sp -= 1
+                elseif esc == 18 and vm.sp >= 1 then
+                    // drop
+                    vm.sp -= 1
+                elseif esc == 27 and vm.sp >= 1 and vm.sp < CFF_MAX_STACK then
+                    // dup
+                    vm.stack[vm.sp as u64] = vm.stack[(vm.sp - 1) as u64]
+                    vm.sp += 1
+                elseif esc == 28 and vm.sp >= 2 then
+                    // exch
+                    local tmp: i64 = vm.stack[(vm.sp - 1) as u64]
+                    vm.stack[(vm.sp - 1) as u64] = vm.stack[(vm.sp - 2) as u64]
+                    vm.stack[(vm.sp - 2) as u64] = tmp
+                else
+                    // Ignore unknown/unused escape op cleanly
+                    vm.sp = 0
+                end
+            else
+                // Unknown opcode
+                return fmt.ERR_BAD_CFF
+            end
+        end
+
+        if fuel == 0 and hit_endchar == 0 then
+            return fmt.ERR_CYCLE_OR_DEPTH
+        end
+
+        close_contour(&vm)
+        out_counts[0] = vm.contour_count
+        out_counts[1] = vm.total_points
+        return fmt.OK
+    end
+
+end

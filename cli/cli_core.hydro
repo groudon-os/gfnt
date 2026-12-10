@@ -1,0 +1,717 @@
+// user/gfnt/cli/cli_core.hydro — Freestanding Dual-Arch CLI Logic for gfnt-tool
+// Subcommands: convert, merge, info, verify, build-system
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/gfnt/cli/cli_core.hydro -o user/gfnt/cli/cli_core.asm
+
+import "user/gfnt/core/format.hydro" as fmt
+import "user/gfnt/core/convert.hydro" as conv
+import "user/gfnt/cli/host_io.asm" as io
+
+export struct CliBuffers
+    in_buf:      *u8
+    in_cap:      u64
+    out_buf:     *u8
+    out_cap:     u64
+    scratch_buf: *u8
+    scratch_cap: u64
+    pool_buf:    *u8
+    pool_cap:    u64
+end
+const assert(sizeof(CliBuffers) == 64)
+
+region text
+
+    // ========================================================================
+    // String & Output Formatting Helpers
+    // ========================================================================
+
+    function cstr_len(s: *const u8): u64
+        if s == nil then return 0 end
+        local n: u64 = 0
+        while s[n] ~= 0 do
+            n += 1
+        end
+        return n
+    end
+
+    function cstr_eq(a: *const u8, b: *const u8): bool
+        if a == nil or b == nil then return false end
+        local i: u64 = 0
+        while true do
+            local ca: u8 = a[i]
+            local cb: u8 = b[i]
+            if ca ~= cb then return false end
+            if ca == 0 then return true end
+            i += 1
+        end
+        return false
+    end
+
+    function parse_u64(s: *const u8): (u64, bool)
+        if s == nil or s[0] == 0 then return 0, false end
+        local val: u64 = 0
+        local i: u64 = 0
+        while s[i] ~= 0 do
+            local ch: u8 = s[i]
+            if ch < 48 or ch > 57 then
+                return 0, false
+            end
+            val = val * 10 + ((ch - 48) as u64)
+            if val > 1000000 then
+                return 0, false
+            end
+            i += 1
+        end
+        return val, true
+    end
+
+    function out_bytes(fd: u64, ptr: *const u8, len: u64)
+        if len > 0 then
+            io.write_fd(fd, ptr, len)
+        end
+    end
+
+    function out_cstr(fd: u64, s: *const u8)
+        out_bytes(fd, s, cstr_len(s))
+    end
+
+    function divmod10_u64(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function out_u64(fd: u64, v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48 // '0'
+        else
+            while cur > 0 do
+                local q, r = divmod10_u64(cur)
+                pos -= 1
+                buf[pos] = (48 + r) as u8
+                cur = q
+            end
+        end
+        out_bytes(fd, &buf[pos], 32 - pos)
+    end
+
+    function out_i64(fd: u64, v: i64)
+        if v < 0 then
+            out_cstr(fd, "-")
+            out_u64(fd, (-v) as u64)
+        else
+            out_u64(fd, v as u64)
+        end
+    end
+
+    function out_hex32(fd: u64, v: u32)
+        local hex: *const u8 = "0123456789abcdef"
+        local buf: [10]u8
+        buf[0] = 48 // '0'
+        buf[1] = 120 // 'x'
+        buf[2] = hex[((v >> 28) & 15) as u64]
+        buf[3] = hex[((v >> 24) & 15) as u64]
+        buf[4] = hex[((v >> 20) & 15) as u64]
+        buf[5] = hex[((v >> 16) & 15) as u64]
+        buf[6] = hex[((v >> 12) & 15) as u64]
+        buf[7] = hex[((v >> 8) & 15) as u64]
+        buf[8] = hex[((v >> 4) & 15) as u64]
+        buf[9] = hex[(v & 15) as u64]
+        out_bytes(fd, &buf[0], 10)
+    end
+
+    function role_name(role: u8): *const u8
+        if role == fmt.ROLE_SANS then return "sans" end
+        if role == fmt.ROLE_SERIF then return "serif" end
+        if role == fmt.ROLE_MONO then return "mono" end
+        if role == fmt.ROLE_DISPLAY then return "display" end
+        if role == fmt.ROLE_SYMBOL then return "symbol" end
+        return "unknown"
+    end
+
+    function slant_name(slant: u8): *const u8
+        if slant == fmt.SLANT_UPRIGHT then return "upright" end
+        if slant == fmt.SLANT_ITALIC then return "italic" end
+        if slant == fmt.SLANT_OBLIQUE then return "oblique" end
+        return "unknown"
+    end
+
+    function kern_name(kf: u8): *const u8
+        if kf == fmt.KERN_NONE then return "none" end
+        if kf == fmt.KERN_CLASS_MATRIX then return "class_matrix" end
+        if kf == fmt.KERN_SORTED_PAIRS then return "sorted_pairs" end
+        return "unknown"
+    end
+
+    function error_name(code: u64): *const u8
+        if code == fmt.OK then return "OK" end
+        if code == fmt.ERR_BAD_PACK then return "ERR_BAD_PACK" end
+        if code == fmt.ERR_TRUNCATED then return "ERR_TRUNCATED" end
+        if code == fmt.ERR_BAD_MAGIC then return "ERR_BAD_MAGIC" end
+        if code == fmt.ERR_BAD_VERSION then return "ERR_BAD_VERSION" end
+        if code == fmt.ERR_BAD_CRC then return "ERR_BAD_CRC" end
+        if code == fmt.ERR_BAD_FACE_COUNT then return "ERR_BAD_FACE_COUNT" end
+        if code == fmt.ERR_BAD_STRINGS then return "ERR_BAD_STRINGS" end
+        if code == fmt.ERR_BAD_FACE_DIR then return "ERR_BAD_FACE_DIR" end
+        if code == fmt.ERR_BAD_FACE_HEADER then return "ERR_BAD_FACE_HEADER" end
+        if code == fmt.ERR_BAD_CMAP then return "ERR_BAD_CMAP" end
+        if code == fmt.ERR_BAD_GLYPHS then return "ERR_BAD_GLYPHS" end
+        if code == fmt.ERR_BAD_OUTLINE then return "ERR_BAD_OUTLINE" end
+        if code == fmt.ERR_BAD_KERN then return "ERR_BAD_KERN" end
+        if code == fmt.ERR_BAD_MSDF then return "ERR_BAD_MSDF" end
+        if code == fmt.ERR_UNSUPPORTED_FORMAT then return "ERR_UNSUPPORTED_FORMAT" end
+        if code == fmt.ERR_VARIABLE_FONT then return "ERR_VARIABLE_FONT" end
+        if code == fmt.ERR_BAD_WOFF then return "ERR_BAD_WOFF" end
+        if code == fmt.ERR_BAD_SFNT then return "ERR_BAD_SFNT" end
+        if code == fmt.ERR_BAD_CFF then return "ERR_BAD_CFF" end
+        if code == fmt.ERR_BUFFER_TOO_SMALL then return "ERR_BUFFER_TOO_SMALL" end
+        if code == fmt.ERR_SCRATCH_TOO_SMALL then return "ERR_SCRATCH_TOO_SMALL" end
+        if code == fmt.ERR_TOO_MANY_FACES then return "ERR_TOO_MANY_FACES" end
+        if code == fmt.ERR_INVALID_ARG then return "ERR_INVALID_ARG" end
+        if code == fmt.ERR_CYCLE_OR_DEPTH then return "ERR_CYCLE_OR_DEPTH" end
+        return "ERR_UNKNOWN"
+    end
+
+    function read_u16_le(src: *const u8, off: u64): u16
+        local b0: u32 = src[off] as u32
+        local b1: u32 = src[off + 1] as u32
+        return (b0 | (b1 << 8)) as u16
+    end
+
+    function read_u32_le(src: *const u8, off: u64): u32
+        local b0: u32 = src[off] as u32
+        local b1: u32 = src[off + 1] as u32
+        local b2: u32 = src[off + 2] as u32
+        local b3: u32 = src[off + 3] as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    end
+
+    function print_usage()
+        out_cstr(2, "Usage: gfnt-tool <command> [args...]\n")
+        out_cstr(2, "Commands:\n")
+        out_cstr(2, "  convert <in.ttf|otf|woff> <out.gfnt> [--role sans|serif|mono|display|symbol] [--weight N] [--slant upright|italic|oblique] [--all | --ui]\n")
+        out_cstr(2, "  merge <out.gfnt> <in1.gfnt> [in2.gfnt ...]\n")
+        out_cstr(2, "  info <in.gfnt>\n")
+        out_cstr(2, "  verify <in.gfnt>\n")
+        out_cstr(2, "  build-system <out.gfnt> <regular.ttf> <medium.ttf> <semibold.ttf> <bold.ttf> <mono.ttf>\n")
+    end
+
+    // ========================================================================
+    // Subcommand: convert
+    // ========================================================================
+
+    function cmd_convert(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 4 then
+            print_usage()
+            return 2
+        end
+        local in_path: *const u8 = argv[2]
+        local out_path: *const u8 = argv[3]
+
+        local opts: conv.ConvertOptions
+        opts.repertoire = conv.REP_ALL
+        opts.role = conv.ROLE_AUTO
+        opts.slant = conv.SLANT_AUTO
+        opts.weight = conv.WEIGHT_AUTO
+        opts.family_ptr = nil
+        opts.family_len = 0
+        opts.style_ptr = nil
+        opts.style_len = 0
+
+        local ai: u64 = 4
+        while ai < argc do
+            local arg: *const u8 = argv[ai]
+            if cstr_eq(arg, "--all") then
+                opts.repertoire = conv.REP_ALL
+                ai += 1
+            elseif cstr_eq(arg, "--ui") then
+                opts.repertoire = conv.REP_SYSTEM_UI
+                ai += 1
+            elseif cstr_eq(arg, "--role") and (ai + 1) < argc then
+                local v: *const u8 = argv[ai + 1]
+                if cstr_eq(v, "sans") then opts.role = fmt.ROLE_SANS
+                elseif cstr_eq(v, "serif") then opts.role = fmt.ROLE_SERIF
+                elseif cstr_eq(v, "mono") then opts.role = fmt.ROLE_MONO
+                elseif cstr_eq(v, "display") then opts.role = fmt.ROLE_DISPLAY
+                elseif cstr_eq(v, "symbol") then opts.role = fmt.ROLE_SYMBOL
+                else
+                    out_cstr(2, "ERROR: invalid --role value\n")
+                    return 2
+                end
+                ai += 2
+            elseif cstr_eq(arg, "--slant") and (ai + 1) < argc then
+                local v: *const u8 = argv[ai + 1]
+                if cstr_eq(v, "upright") then opts.slant = fmt.SLANT_UPRIGHT
+                elseif cstr_eq(v, "italic") then opts.slant = fmt.SLANT_ITALIC
+                elseif cstr_eq(v, "oblique") then opts.slant = fmt.SLANT_OBLIQUE
+                else
+                    out_cstr(2, "ERROR: invalid --slant value\n")
+                    return 2
+                end
+                ai += 2
+            elseif cstr_eq(arg, "--weight") and (ai + 1) < argc then
+                local wv, wok = parse_u64(argv[ai + 1])
+                if not wok or wv < 100 or wv > 900 then
+                    out_cstr(2, "ERROR: --weight must be 100..900\n")
+                    return 2
+                end
+                opts.weight = wv as u16
+                ai += 2
+            else
+                out_cstr(2, "ERROR: unknown argument: ")
+                out_cstr(2, arg)
+                out_cstr(2, "\n")
+                return 2
+            end
+        end
+
+        local rlen: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+        if rlen <= 0 then
+            out_cstr(2, "ERROR: failed to read input file: ")
+            out_cstr(2, in_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local cp: conv.ConvertParams
+        cp.src = bufs.in_buf as *const u8
+        cp.src_len = rlen as u64
+        cp.dst = bufs.out_buf
+        cp.dst_cap = bufs.out_cap
+        cp.scratch = bufs.scratch_buf
+        cp.scratch_cap = bufs.scratch_cap
+        cp.options.repertoire = opts.repertoire
+        cp.options.role = opts.role
+        cp.options.slant = opts.slant
+        cp.options.weight = opts.weight
+        cp.options.family_ptr = opts.family_ptr
+        cp.options.family_len = opts.family_len
+        cp.options.style_ptr = opts.style_ptr
+        cp.options.style_len = opts.style_len
+        cp.out_bytes = 0
+
+        local st: u64 = conv.convert_font(&cp)
+        if st ~= fmt.OK then
+            out_cstr(2, "ERROR: convert failed: ")
+            out_cstr(2, error_name(st))
+            out_cstr(2, " (")
+            out_u64(2, st)
+            out_cstr(2, ")\n")
+            return 1
+        end
+
+        local wst: i64 = io.write_entire_file(out_path, bufs.out_buf as *const u8, cp.out_bytes)
+        if wst < 0 then
+            out_cstr(2, "ERROR: failed to write output file: ")
+            out_cstr(2, out_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local face_off: u64 = read_u32_le(bufs.out_buf as *const u8, fmt.FILE_HEADER_SIZE) as u64
+        local fh: *const fmt.FaceHeader = ((bufs.out_buf as usize) + (face_off as usize)) as *const fmt.FaceHeader
+
+        out_cstr(1, "Converted ")
+        out_cstr(1, in_path)
+        out_cstr(1, " -> ")
+        out_cstr(1, out_path)
+        out_cstr(1, " (")
+        out_u64(1, cp.out_bytes)
+        out_cstr(1, " B, ")
+        out_u64(1, fh.glyph_count as u64)
+        out_cstr(1, " glyphs, kern=")
+        out_cstr(1, kern_name(fh.kern_format))
+        out_cstr(1, ")\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: merge
+    // ========================================================================
+
+    function cmd_merge(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 4 then
+            print_usage()
+            return 2
+        end
+        local out_path: *const u8 = argv[2]
+        local n_inputs: u64 = argc - 3
+        if n_inputs == 0 or n_inputs > (fmt.MAX_FACES as u64) then
+            out_cstr(2, "ERROR: merge supports 1..16 input packs\n")
+            return 2
+        end
+
+        local inputs: [16]conv.MergeInput
+        local pool_cur: u64 = 0
+        local i: u64 = 0
+        while i < n_inputs do
+            local p: *const u8 = argv[i + 3]
+            if pool_cur >= bufs.pool_cap then
+                out_cstr(2, "ERROR: merge pool capacity exceeded\n")
+                return 1
+            end
+            local avail: u64 = bufs.pool_cap - pool_cur
+            local dst_p: *u8 = ((bufs.pool_buf as usize) + (pool_cur as usize)) as *u8
+            local n: i64 = io.read_entire_file(p, dst_p, avail)
+            if n <= 0 then
+                out_cstr(2, "ERROR: failed to read input pack: ")
+                out_cstr(2, p)
+                out_cstr(2, "\n")
+                return 1
+            end
+            inputs[i].data = dst_p as *const u8
+            inputs[i].len = n as u64
+            pool_cur = fmt.align_up_4(pool_cur + (n as u64))
+            i += 1
+        end
+
+        local mp: conv.MergeParams
+        mp.inputs = &inputs[0]
+        mp.input_count = n_inputs
+        mp.dst = bufs.out_buf
+        mp.dst_cap = bufs.out_cap
+        mp.out_bytes = 0
+
+        local st: u64 = conv.merge_packs(&mp)
+        if st ~= fmt.OK then
+            out_cstr(2, "ERROR: merge failed: ")
+            out_cstr(2, error_name(st))
+            out_cstr(2, " (")
+            out_u64(2, st)
+            out_cstr(2, ")\n")
+            return 1
+        end
+
+        if io.write_entire_file(out_path, bufs.out_buf as *const u8, mp.out_bytes) < 0 then
+            out_cstr(2, "ERROR: failed to write merged pack: ")
+            out_cstr(2, out_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local faces: u64 = read_u16_le(bufs.out_buf as *const u8, 6) as u64
+        out_cstr(1, "Merged ")
+        out_u64(1, n_inputs)
+        out_cstr(1, " inputs -> ")
+        out_cstr(1, out_path)
+        out_cstr(1, " (")
+        out_u64(1, faces)
+        out_cstr(1, " faces, ")
+        out_u64(1, mp.out_bytes)
+        out_cstr(1, " B)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: verify
+    // ========================================================================
+
+    function cmd_verify(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 3 then
+            print_usage()
+            return 2
+        end
+        local in_path: *const u8 = argv[2]
+        local n: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+        if n <= 0 then
+            out_cstr(2, "ERROR: failed to read file: ")
+            out_cstr(2, in_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+        local st: u64 = fmt.verify_pack(bufs.in_buf as *const u8, n as u64)
+        if st ~= fmt.OK then
+            out_cstr(2, "INVALID: ")
+            out_cstr(2, in_path)
+            out_cstr(2, " -> ")
+            out_cstr(2, error_name(st))
+            out_cstr(2, " (code ")
+            out_u64(2, st)
+            out_cstr(2, ")\n")
+            return 1
+        end
+        local faces: u64 = read_u16_le(bufs.in_buf as *const u8, 6) as u64
+        out_cstr(1, "OK: ")
+        out_cstr(1, in_path)
+        out_cstr(1, " valid GFNT v2 (")
+        out_u64(1, faces)
+        out_cstr(1, " faces, ")
+        out_u64(1, n as u64)
+        out_cstr(1, " B)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: info
+    // ========================================================================
+
+    function cmd_info(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 3 then
+            print_usage()
+            return 2
+        end
+        local in_path: *const u8 = argv[2]
+        local n: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+        if n <= 0 then
+            out_cstr(2, "ERROR: failed to read file: ")
+            out_cstr(2, in_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+        local data: *const u8 = bufs.in_buf as *const u8
+        local st: u64 = fmt.verify_pack(data, n as u64)
+        if st ~= fmt.OK then
+            out_cstr(2, "INVALID: ")
+            out_cstr(2, in_path)
+            out_cstr(2, " -> ")
+            out_cstr(2, error_name(st))
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        local hdr: *const fmt.FileHeader = data as *const fmt.FileHeader
+        local str_ptr: *const u8 = ((data as usize) + (hdr.strings_off as usize)) as *const u8
+
+        out_cstr(1, "GFNT v")
+        out_u64(1, hdr.version as u64)
+        out_cstr(1, " pack: ")
+        out_cstr(1, in_path)
+        out_cstr(1, "\n")
+        out_cstr(1, "  total_bytes: ")
+        out_u64(1, hdr.total_bytes as u64)
+        out_cstr(1, ", faces: ")
+        out_u64(1, hdr.face_count as u64)
+        out_cstr(1, ", strings: ")
+        out_u64(1, hdr.strings_len as u64)
+        out_cstr(1, " B, crc32c: ")
+        if (hdr.flags & fmt.PACK_FLAG_HAS_CRC) ~= 0 then
+            out_hex32(1, hdr.crc32c)
+            out_cstr(1, " (verified)\n")
+        else
+            out_cstr(1, "none\n")
+        end
+
+        local i: u64 = 0
+        while i < (hdr.face_count as u64) do
+            local dir_off: u64 = fmt.FILE_HEADER_SIZE + i * fmt.FACE_DIR_SIZE
+            local face_off: u64 = read_u32_le(data, dir_off) as u64
+            local face_len: u64 = read_u32_le(data, dir_off + 4) as u64
+            local face_ptr: *const u8 = ((data as usize) + (face_off as usize)) as *const u8
+            local fh: *const fmt.FaceHeader = face_ptr as *const fmt.FaceHeader
+
+            out_cstr(1, "  Face ")
+            out_u64(1, i)
+            out_cstr(1, ": \"")
+            out_bytes(1, ((str_ptr as usize) + (fh.family_off as usize)) as *const u8, fh.family_len as u64)
+            out_cstr(1, "\" \"")
+            out_bytes(1, ((str_ptr as usize) + (fh.style_off as usize)) as *const u8, fh.style_len as u64)
+            out_cstr(1, "\" role=")
+            out_cstr(1, role_name(fh.role))
+            out_cstr(1, " weight=")
+            out_u64(1, fh.weight as u64)
+            out_cstr(1, " slant=")
+            out_cstr(1, slant_name(fh.slant))
+            out_cstr(1, " (")
+            out_u64(1, face_len)
+            out_cstr(1, " B)\n")
+
+            out_cstr(1, "    metrics: upem=")
+            out_u64(1, fh.upem as u64)
+            out_cstr(1, " asc=")
+            out_i64(1, fh.ascent as i64)
+            out_cstr(1, " desc=")
+            out_i64(1, fh.descent as i64)
+            out_cstr(1, " gap=")
+            out_i64(1, fh.line_gap as i64)
+            out_cstr(1, " xh=")
+            out_i64(1, fh.x_height as i64)
+            out_cstr(1, " ch=")
+            out_i64(1, fh.cap_height as i64)
+            out_cstr(1, " ov=")
+            out_i64(1, fh.blue_overshoot as i64)
+            out_cstr(1, "\n")
+
+            out_cstr(1, "    glyphs=")
+            out_u64(1, fh.glyph_count as u64)
+            out_cstr(1, " outlines=")
+            out_u64(1, fh.outlines_len as u64)
+            out_cstr(1, " B kern=")
+            out_cstr(1, kern_name(fh.kern_format))
+            if fh.kern_format == fmt.KERN_CLASS_MATRIX then
+                local kp: *const u8 = ((face_ptr as usize) + (fh.kern_off as usize)) as *const u8
+                out_cstr(1, "(")
+                out_u64(1, read_u16_le(kp, 0) as u64)
+                out_cstr(1, "x")
+                out_u64(1, read_u16_le(kp, 2) as u64)
+                out_cstr(1, ", ")
+                out_u64(1, fh.kern_len as u64)
+                out_cstr(1, " B)")
+            elseif fh.kern_format == fmt.KERN_SORTED_PAIRS then
+                local kp: *const u8 = ((face_ptr as usize) + (fh.kern_off as usize)) as *const u8
+                out_cstr(1, "(")
+                out_u64(1, read_u32_le(kp, 0) as u64)
+                out_cstr(1, " pairs, ")
+                out_u64(1, fh.kern_len as u64)
+                out_cstr(1, " B)")
+            end
+            out_cstr(1, " msdf=")
+            out_u64(1, fh.msdf_len as u64)
+            out_cstr(1, " B\n")
+
+            i += 1
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // Subcommand: build-system <out> <reg> <med> <semi> <bold> <mono>
+    // ========================================================================
+
+    function cmd_build_system(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc ~= 8 then
+            print_usage()
+            return 2
+        end
+        local out_path: *const u8 = argv[2]
+        local roles: [5]u8
+        roles[0] = fmt.ROLE_SANS
+        roles[1] = fmt.ROLE_SANS
+        roles[2] = fmt.ROLE_SANS
+        roles[3] = fmt.ROLE_SANS
+        roles[4] = fmt.ROLE_MONO
+
+        local weights: [5]u16
+        weights[0] = 400
+        weights[1] = 500
+        weights[2] = 600
+        weights[3] = 700
+        weights[4] = 400
+
+        local inputs: [5]conv.MergeInput
+        local pool_cur: u64 = 0
+
+        local i: u64 = 0
+        while i < 5 do
+            local in_path: *const u8 = argv[i + 3]
+            local rlen: i64 = io.read_entire_file(in_path, bufs.in_buf, bufs.in_cap)
+            if rlen <= 0 then
+                out_cstr(2, "ERROR: failed to read system font: ")
+                out_cstr(2, in_path)
+                out_cstr(2, "\n")
+                return 1
+            end
+
+            if pool_cur >= bufs.pool_cap then
+                out_cstr(2, "ERROR: system build pool capacity exceeded\n")
+                return 1
+            end
+            local dst_p: *u8 = ((bufs.pool_buf as usize) + (pool_cur as usize)) as *u8
+            local avail: u64 = bufs.pool_cap - pool_cur
+
+            local cp: conv.ConvertParams
+            cp.src = bufs.in_buf as *const u8
+            cp.src_len = rlen as u64
+            cp.dst = dst_p
+            cp.dst_cap = avail
+            cp.scratch = bufs.scratch_buf
+            cp.scratch_cap = bufs.scratch_cap
+            cp.options.repertoire = conv.REP_SYSTEM_UI
+            cp.options.role = roles[i]
+            cp.options.slant = fmt.SLANT_UPRIGHT
+            cp.options.weight = weights[i]
+            cp.options.family_ptr = nil
+            cp.options.family_len = 0
+            cp.options.style_ptr = nil
+            cp.options.style_len = 0
+            cp.out_bytes = 0
+
+            local st: u64 = conv.convert_font(&cp)
+            if st ~= fmt.OK then
+                out_cstr(2, "ERROR: failed converting ")
+                out_cstr(2, in_path)
+                out_cstr(2, ": ")
+                out_cstr(2, error_name(st))
+                out_cstr(2, "\n")
+                return 1
+            end
+
+            inputs[i].data = dst_p as *const u8
+            inputs[i].len = cp.out_bytes
+            pool_cur = fmt.align_up_4(pool_cur + cp.out_bytes)
+            i += 1
+        end
+
+        local mp: conv.MergeParams
+        mp.inputs = &inputs[0]
+        mp.input_count = 5
+        mp.dst = bufs.out_buf
+        mp.dst_cap = bufs.out_cap
+        mp.out_bytes = 0
+
+        local mst: u64 = conv.merge_packs(&mp)
+        if mst ~= fmt.OK then
+            out_cstr(2, "ERROR: system merge failed: ")
+            out_cstr(2, error_name(mst))
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        if io.write_entire_file(out_path, bufs.out_buf as *const u8, mp.out_bytes) < 0 then
+            out_cstr(2, "ERROR: failed to write system pack: ")
+            out_cstr(2, out_path)
+            out_cstr(2, "\n")
+            return 1
+        end
+
+        out_cstr(1, "Built system GFNT v2 pack -> ")
+        out_cstr(1, out_path)
+        out_cstr(1, " (5 faces, ")
+        out_u64(1, mp.out_bytes)
+        out_cstr(1, " B)\n")
+        return 0
+    end
+
+    // ========================================================================
+    // Top-Level CLI Dispatcher
+    // ========================================================================
+
+    export function run_cli(argc: u64, argv: *const *const u8, bufs: *CliBuffers): u64
+        if argc < 2 then
+            print_usage()
+            return 2
+        end
+        local cmd: *const u8 = argv[1]
+        if cstr_eq(cmd, "convert") then
+            return cmd_convert(argc, argv, bufs)
+        elseif cstr_eq(cmd, "merge") then
+            return cmd_merge(argc, argv, bufs)
+        elseif cstr_eq(cmd, "info") then
+            return cmd_info(argc, argv, bufs)
+        elseif cstr_eq(cmd, "verify") then
+            return cmd_verify(argc, argv, bufs)
+        elseif cstr_eq(cmd, "build-system") then
+            return cmd_build_system(argc, argv, bufs)
+        end
+        out_cstr(2, "ERROR: unknown command: ")
+        out_cstr(2, cmd)
+        out_cstr(2, "\n")
+        print_usage()
+        return 2
+    end
+
+end

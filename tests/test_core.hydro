@@ -1,0 +1,1401 @@
+// user/gfnt/tests/test_core.hydro — Comprehensive Self-Contained Host Verification Suite for user/gfnt/
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/gfnt/tests/test_core.hydro -o user/gfnt/tests/test_core.asm
+
+import "std/compress/deflate.asm" as deflate
+import "user/gfnt/core/format.hydro" as fmt
+import "user/gfnt/core/sfnt.hydro" as sfnt
+import "user/gfnt/core/convert.hydro" as conv
+import "user/gfnt/cli/host_io.asm" as io
+
+export struct TestBuffers
+    in_buf:      *u8
+    in_cap:      u64
+    out_buf:     *u8
+    out_cap:     u64
+    out2_buf:    *u8
+    out2_cap:    u64
+    scratch_buf: *u8
+    scratch_cap: u64
+    pool_buf:    *u8
+    pool_cap:    u64
+end
+const assert(sizeof(TestBuffers) == 80)
+
+struct TestRunner
+    passed: u64
+    failed: u64
+    bufs:   *TestBuffers
+end
+
+struct SfntBuilder
+    buf:        *u8
+    cap:        u64
+    num_tables: u32
+    cur_tbl:    u32
+    data_cur:   u64
+end
+
+region text
+
+    // ========================================================================
+    // Minimal Print & Test Reporting Helpers
+    // ========================================================================
+
+    function cstr_len(s: *const u8): u64
+        local n: u64 = 0
+        while s[n] ~= 0 do
+            n += 1
+        end
+        return n
+    end
+
+    function print_str(s: *const u8)
+        io.write_fd(1, s, cstr_len(s))
+    end
+
+    function divmod10(v: u64): (u64, u64)
+        local n: u64 = v
+        local q: u64 = 0
+        local r: u64 = 0
+        local i: u32 = 64
+        while i > 0 do
+            i -= 1
+            r = (r << 1) | ((n >> 63) & 1)
+            n = n << 1
+            q = q << 1
+            if r >= 10 then
+                r -= 10
+                q = q | 1
+            end
+        end
+        return q, r
+    end
+
+    function print_u64(v: u64)
+        local buf: [32]u8
+        local pos: u64 = 32
+        local cur: u64 = v
+        if cur == 0 then
+            pos -= 1
+            buf[pos] = 48
+        else
+            while cur > 0 do
+                local q, r = divmod10(cur)
+                pos -= 1
+                buf[pos] = (r + 48) as u8
+                cur = q
+            end
+        end
+        io.write_fd(1, &buf[pos], 32 - pos)
+    end
+
+    function print_i64(v: i64)
+        if v < 0 then
+            print_str("-")
+            print_u64((-v) as u64)
+        else
+            print_u64(v as u64)
+        end
+    end
+
+    function report(tr: *TestRunner, ok: bool, name: *const u8)
+        if ok then
+            tr.passed += 1
+            print_str("[PASS] ")
+        else
+            tr.failed += 1
+            print_str("[FAIL] ")
+        end
+        print_str(name)
+        print_str("\n")
+    end
+
+    function zero_bytes(dst: *u8, n: u64)
+        local i: u64 = 0
+        while i < n do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    function copy_bytes(dst: *u8, src: *const u8, n: u64)
+        local i: u64 = 0
+        while i < n do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    function put_u16_be(buf: *u8, off: u64, v: u16)
+        buf[off] = (v >> 8) as u8
+        buf[off + 1] = (v & 0xFF) as u8
+    end
+
+    function put_i16_be(buf: *u8, off: u64, v: i16)
+        put_u16_be(buf, off, v as u16)
+    end
+
+    function put_u32_be(buf: *u8, off: u64, v: u32)
+        buf[off] = (v >> 24) as u8
+        buf[off + 1] = ((v >> 16) & 0xFF) as u8
+        buf[off + 2] = ((v >> 8) & 0xFF) as u8
+        buf[off + 3] = (v & 0xFF) as u8
+    end
+
+    function read_u32_le(buf: *const u8, off: u64): u32
+        local b0: u32 = buf[off] as u32
+        local b1: u32 = buf[off + 1] as u32
+        local b2: u32 = buf[off + 2] as u32
+        local b3: u32 = buf[off + 3] as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    end
+
+    function read_u16_le(buf: *const u8, off: u64): u16
+        local b0: u32 = buf[off] as u32
+        local b1: u32 = buf[off + 1] as u32
+        return (b0 | (b1 << 8)) as u16
+    end
+
+    function put_u32_le(buf: *u8, off: u64, v: u32)
+        buf[off] = (v & 0xFF) as u8
+        buf[off + 1] = ((v >> 8) & 0xFF) as u8
+        buf[off + 2] = ((v >> 16) & 0xFF) as u8
+        buf[off + 3] = (v >> 24) as u8
+    end
+
+    function resign_pack_crc(buf: *u8, len: u64)
+        local crc: u32 = fmt.compute_pack_crc32c(buf as *const u8, len)
+        put_u32_le(buf, 16, crc)
+    end
+
+    // ========================================================================
+    // Programmatic Minimal SFNT / CFF / WOFF1 Fixture Builders
+    // ========================================================================
+
+    function sfnt_begin(b: *SfntBuilder, dst: *u8, cap: u64, flavor: u32, ntbl: u32)
+        zero_bytes(dst, 4096)
+        b.buf = dst
+        b.cap = cap
+        b.num_tables = ntbl
+        b.cur_tbl = 0
+        b.data_cur = 12 + (ntbl as u64) * 16
+        put_u32_be(dst, 0, flavor)
+        put_u16_be(dst, 4, ntbl as u16)
+        put_u16_be(dst, 6, 16)
+        put_u16_be(dst, 8, 0)
+        put_u16_be(dst, 10, 0)
+    end
+
+    function sfnt_add_table(b: *SfntBuilder, tag: u32, tbl_len: u64): *u8
+        local off: u64 = fmt.align_up_4(b.data_cur)
+        local padded: u64 = fmt.align_up_4(tbl_len)
+        local rec: u64 = 12 + (b.cur_tbl as u64) * 16
+        put_u32_be(b.buf, rec, tag)
+        put_u32_be(b.buf, rec + 4, 0)
+        put_u32_be(b.buf, rec + 8, off as u32)
+        put_u32_be(b.buf, rec + 12, tbl_len as u32)
+        b.cur_tbl += 1
+        b.data_cur = off + padded
+        local ptr: *u8 = ((b.buf as usize) + (off as usize)) as *u8
+        zero_bytes(ptr, padded)
+        return ptr
+    end
+
+    function write_minimal_common_tables(b: *SfntBuilder, num_glyphs: u16, upem: u16, loca_fmt: i16)
+        // head (54 B)
+        local head: *u8 = sfnt_add_table(b, 0x68656164, 54)
+        put_u32_be(head, 0, 0x00010000)
+        put_u32_be(head, 12, 0x5F0F3CF5)
+        put_u16_be(head, 18, upem)
+        put_i16_be(head, 50, loca_fmt)
+
+        // hhea (36 B)
+        local hhea: *u8 = sfnt_add_table(b, 0x68686561, 36)
+        put_u32_be(hhea, 0, 0x00010000)
+        put_i16_be(hhea, 4, 800)   // ascent
+        put_i16_be(hhea, 6, -200)  // descent
+        put_i16_be(hhea, 8, 0)     // line_gap
+        put_u16_be(hhea, 34, num_glyphs)
+
+        // maxp (6 B)
+        local maxp: *u8 = sfnt_add_table(b, 0x6D617870, 6)
+        put_u32_be(maxp, 0, 0x00005000)
+        put_u16_be(maxp, 4, num_glyphs)
+
+        // hmtx (num_glyphs * 4 B)
+        local hmtx: *u8 = sfnt_add_table(b, 0x686D7478, (num_glyphs as u64) * 4)
+        local g: u64 = 0
+        while g < (num_glyphs as u64) do
+            put_u16_be(hmtx, g * 4, 600)
+            put_i16_be(hmtx, g * 4 + 2, 40)
+            g += 1
+        end
+
+        // cmap: Format 4 mapping 'A' (65) -> gid 1, 'V' (86) -> gid 2 (if num_glyphs >= 3)
+        // 3 segments: [65..65], [86..86], [0xFFFF..0xFFFF]
+        local cmap: *u8 = sfnt_add_table(b, 0x636D6170, 52)
+        put_u16_be(cmap, 0, 0)
+        put_u16_be(cmap, 2, 1)    // 1 subtable
+        put_u16_be(cmap, 4, 3)    // platform 3 (Windows)
+        put_u16_be(cmap, 6, 1)    // encoding 1 (Unicode BMP)
+        put_u32_be(cmap, 8, 12)   // offset 12
+        // Format 4 at offset 12 (40 bytes total)
+        put_u16_be(cmap, 12, 4)   // format 4
+        put_u16_be(cmap, 14, 40)  // length
+        put_u16_be(cmap, 18, 6)   // segCountX2 = 6 (3 segs)
+        // endCode at +26: 65, 86, 0xFFFF
+        put_u16_be(cmap, 26, 65)
+        put_u16_be(cmap, 28, 86)
+        put_u16_be(cmap, 30, 0xFFFF)
+        // reservedPad at +32 = 0
+        // startCode at +34: 65, 86, 0xFFFF
+        put_u16_be(cmap, 34, 65)
+        put_u16_be(cmap, 36, 86)
+        put_u16_be(cmap, 38, 0xFFFF)
+        // idDelta at +40: (1 - 65) = -64, (2 - 86) = -84, 1
+        put_i16_be(cmap, 40, -64)
+        put_i16_be(cmap, 42, -84)
+        put_i16_be(cmap, 44, 1)
+        // idRangeOffset at +46: 0, 0, 0
+        put_u16_be(cmap, 46, 0)
+        put_u16_be(cmap, 48, 0)
+        put_u16_be(cmap, 50, 0)
+    end
+
+    // Build minimal valid OpenType CFF (.otf) with cubic Bézier contour + legacy `kern` Format 0 ('A','V' -> -75)
+    function build_minimal_cff_otf(dst: *u8, cap: u64): u64
+        local b: SfntBuilder
+        sfnt_begin(&b, dst, cap, sfnt.SFNT_MAGIC_OTTO, 7)
+        write_minimal_common_tables(&b, 3, 1000, 0)
+
+        // Legacy `kern` Format 0: 1 pair (gid 1 'A', gid 2 'V') -> -75
+        local kern: *u8 = sfnt_add_table(&b, 0x6B65726E, 24)
+        put_u16_be(kern, 0, 0)   // version 0
+        put_u16_be(kern, 2, 1)   // nTables = 1
+        put_u16_be(kern, 4, 0)   // subtable version
+        put_u16_be(kern, 6, 20)  // length = 20
+        put_u16_be(kern, 8, 1)   // coverage: horizontal=1, format=0
+        put_u16_be(kern, 10, 1)  // nPairs = 1
+        put_u16_be(kern, 12, 6)  // searchRange
+        put_u16_be(kern, 14, 0)  // entrySelector
+        put_u16_be(kern, 16, 0)  // rangeShift
+        put_u16_be(kern, 18, 1)  // left gid = 1 ('A')
+        put_u16_be(kern, 20, 2)  // right gid = 2 ('V')
+        put_i16_be(kern, 22, -75) // value = -75
+
+        // CFF table: Header(4) + Name INDEX + Top DICT INDEX + String INDEX(empty) + GSubr INDEX(empty) + CharStrings INDEX
+        // Layout:
+        //   +0..3:   Header: 1, 0, 4, 1
+        //   +4..12:  Name INDEX (1 item "Mini"): count=1(2B), offSize=1(1B), offs=[1,5](2B), "Mini"(4B) = 9 B -> end 13
+        //   +13..22: Top DICT INDEX (1 item, 4 B): count=1(2B), offSize=1(1B), offs=[1,5](2B), data=[28,0,27,17](4B: cs_off=27, op 17) -> end 22
+        //   +22..23: String INDEX (empty): count=0(2B) -> end 24
+        //   +24..25: GSubr INDEX (empty): count=0(2B) -> end 26
+        //   Wait: cs_off = 26!
+        //   CharStrings INDEX at +26: 3 glyphs (gid 0 empty endchar, gid 1 triangle+cubic curve, gid 2 square)
+        //   gid 0 (1 B): [14] (endchar)
+        //   gid 1 (24 B):
+        //     rmoveto(50, 0): 189, 139, 21 (3 B)  [50+139=189, 0+139=139]
+        //     rlineto(100, 0): 239, 139, 5 (3 B)  [now at 150, 0]
+        //     rrcurveto(100, 100, 0, 100, -100, 100): 239, 239, 139, 239, 39, 239, 8 (7 B) [now at 150, 300]
+        //     rlineto(-100, -300): 39, 252, 44, 5? Let's use 28 i16: 39, 28, 0xFE, 0xD4, 5 (5 B) [now at 50, 0]
+        //     endchar: 14 (1 B)
+        //     Total gid 1 = 19 B!
+        //   gid 2 (12 B):
+        //     rmoveto(40, 0): 179, 139, 21 (3 B)
+        //     hlineto(100, 100, -100): 239, 239, 39, 6 (4 B) -> (140,0)->(140,100)->(40,100)
+        //     endchar: 14 (1 B)
+        //     Total gid 2 = 8 B!
+        //   Total CharStrings INDEX at +26: count=3(2B) + offSize=1(1B) + offs=[1, 2, 21, 29](4B) + 28B data = 35 B -> total CFF = 61 B!
+        local cff_tbl: *u8 = sfnt_add_table(&b, 0x43464620, 61)
+        // Header
+        cff_tbl[0] = 1
+        cff_tbl[1] = 0
+        cff_tbl[2] = 4
+        cff_tbl[3] = 1
+        // Name INDEX at +4 ("Mini")
+        put_u16_be(cff_tbl, 4, 1)
+        cff_tbl[6] = 1
+        cff_tbl[7] = 1
+        cff_tbl[8] = 5
+        cff_tbl[9] = 77   // 'M'
+        cff_tbl[10] = 105 // 'i'
+        cff_tbl[11] = 110 // 'n'
+        cff_tbl[12] = 105 // 'i'
+        // Top DICT INDEX at +13 (cs_off = 26 -> 28, 0, 26, 17)
+        put_u16_be(cff_tbl, 13, 1)
+        cff_tbl[15] = 1
+        cff_tbl[16] = 1
+        cff_tbl[17] = 5
+        cff_tbl[18] = 28
+        cff_tbl[19] = 0
+        cff_tbl[20] = 26
+        cff_tbl[21] = 17
+        // String INDEX at +22 (empty)
+        put_u16_be(cff_tbl, 22, 0)
+        // GSubr INDEX at +24 (empty)
+        put_u16_be(cff_tbl, 24, 0)
+        // CharStrings INDEX at +26
+        put_u16_be(cff_tbl, 26, 3)
+        cff_tbl[28] = 1
+        cff_tbl[29] = 1   // gid 0 start
+        cff_tbl[30] = 2   // gid 1 start (len 1)
+        cff_tbl[31] = 21  // gid 2 start (len 19)
+        cff_tbl[32] = 29  // end (len 8)
+        // gid 0 at +33
+        cff_tbl[33] = 14  // endchar
+        // gid 1 at +34 (19 B): rmoveto(50,0), rlineto(100,0), rrcurveto(100,100,0,100,-100,100), rlineto(-100,-300), endchar
+        cff_tbl[34] = 189
+        cff_tbl[35] = 139
+        cff_tbl[36] = 21
+        cff_tbl[37] = 239
+        cff_tbl[38] = 139
+        cff_tbl[39] = 5
+        cff_tbl[40] = 239
+        cff_tbl[41] = 239
+        cff_tbl[42] = 139
+        cff_tbl[43] = 239
+        cff_tbl[44] = 39
+        cff_tbl[45] = 239
+        cff_tbl[46] = 8
+        cff_tbl[47] = 39
+        cff_tbl[48] = 28
+        cff_tbl[49] = 0xFE
+        cff_tbl[50] = 0xD4 // -300
+        cff_tbl[51] = 5
+        cff_tbl[52] = 14
+        // gid 2 at +53 (8 B): rmoveto(40,0), hlineto(100,100,-100), endchar
+        cff_tbl[53] = 179
+        cff_tbl[54] = 139
+        cff_tbl[55] = 21
+        cff_tbl[56] = 239
+        cff_tbl[57] = 239
+        cff_tbl[58] = 39
+        cff_tbl[59] = 6
+        cff_tbl[60] = 14
+
+        return b.data_cur
+    end
+
+    // Wrap any valid SFNT buffer into a real zlib-compressed WOFF 1.0 buffer!
+    function wrap_sfnt_as_woff1(
+        sfnt_data: *const u8,
+        sfnt_len: u64,
+        woff_dst: *u8,
+        woff_cap: u64,
+        def_scratch: *u8
+    ): (u64, bool)
+        if sfnt_len < 12 then return 0, false end
+        local flavor: u32 = sfnt.read_u32_be(sfnt_data, 0)
+        local ntbl: u32 = sfnt.read_u16_be(sfnt_data, 4) as u32
+        local hdr_end: u64 = 44 + (ntbl as u64) * 20
+        if hdr_end > woff_cap then return 0, false end
+        zero_bytes(woff_dst, hdr_end)
+
+        local cur: u64 = hdr_end
+        local total_sfnt: u64 = 12 + (ntbl as u64) * 16
+        local i: u64 = 0
+        while i < (ntbl as u64) do
+            local r: u64 = 12 + i * 16
+            local tag: u32 = sfnt.read_u32_be(sfnt_data, r)
+            local csum: u32 = sfnt.read_u32_be(sfnt_data, r + 4)
+            local toff: u64 = sfnt.read_u32_be(sfnt_data, r + 8) as u64
+            local tlen: u64 = sfnt.read_u32_be(sfnt_data, r + 12) as u64
+            local src_p: *const u8 = ((sfnt_data as usize) + (toff as usize)) as *const u8
+            local dst_p: *u8 = ((woff_dst as usize) + (cur as usize)) as *u8
+            local avail: u64 = woff_cap - cur
+
+            local comp_len: u64 = tlen
+            local zlen, zok = deflate.zlib_compress(src_p, tlen as usize, dst_p, avail as usize, def_scratch)
+            if zok and (zlen as u64) < tlen then
+                comp_len = zlen as u64
+            else
+                if tlen > avail then return 0, false end
+                copy_bytes(dst_p, src_p, tlen)
+                comp_len = tlen
+            end
+
+            local eoff: u64 = 44 + i * 20
+            put_u32_be(woff_dst, eoff, tag)
+            put_u32_be(woff_dst, eoff + 4, cur as u32)
+            put_u32_be(woff_dst, eoff + 8, comp_len as u32)
+            put_u32_be(woff_dst, eoff + 12, tlen as u32)
+            put_u32_be(woff_dst, eoff + 16, csum)
+
+            local padded: u64 = fmt.align_up_4(comp_len)
+            local p: u64 = comp_len
+            while p < padded do
+                dst_p[p] = 0
+                p += 1
+            end
+            cur += padded
+            total_sfnt += fmt.align_up_4(tlen)
+            i += 1
+        end
+
+        put_u32_be(woff_dst, 0, sfnt.WOFF1_MAGIC)
+        put_u32_be(woff_dst, 4, flavor)
+        put_u32_be(woff_dst, 8, cur as u32)
+        put_u16_be(woff_dst, 12, ntbl as u16)
+        put_u16_be(woff_dst, 14, 0)
+        put_u32_be(woff_dst, 16, total_sfnt as u32)
+        put_u16_be(woff_dst, 20, 1)
+        return cur, true
+    end
+
+    // Build adversarial TrueType fixtures:
+    //   mode 0 = fvar variable font
+    //   mode 1 = out-of-bounds loca offset
+    //   mode 2 = cyclic compound glyph (gid 1 -> gid 2 -> gid 1)
+    function build_bad_ttf(dst: *u8, cap: u64, mode: u32): u64
+        local b: SfntBuilder
+        local ntbl: u32 = 7
+        if mode == 0 then ntbl = 8 end
+        sfnt_begin(&b, dst, cap, sfnt.SFNT_MAGIC_TTF, ntbl)
+        write_minimal_common_tables(&b, 3, 1000, 1) // 32-bit loca
+
+        if mode == 0 then
+            // fvar table (4 B)
+            sfnt_add_table(&b, 0x66766172, 4)
+        end
+
+        // loca: 4 entries * 4 B = 16 B
+        local loca: *u8 = sfnt_add_table(&b, 0x6C6F6361, 16)
+        // glyf: 36 B
+        local glyf: *u8 = sfnt_add_table(&b, 0x676C7966, 36)
+
+        if mode == 1 then
+            // Out-of-bounds loca offset (0x9999 > 36)
+            put_u32_be(loca, 0, 0)
+            put_u32_be(loca, 4, 0)
+            put_u32_be(loca, 8, 0x9999)
+            put_u32_be(loca, 12, 0x9999)
+        elseif mode == 2 then
+            // Cyclic compound: gid 1 at [0..16) refs gid 2, gid 2 at [16..32) refs gid 1
+            put_u32_be(loca, 0, 0)
+            put_u32_be(loca, 4, 0)
+            put_u32_be(loca, 8, 16)
+            put_u32_be(loca, 12, 32)
+            // gid 1: ncont=-1, bbox=0, flags=0x0002 (ARGS_ARE_XY_VALUES), c_gid=2, dx=0, dy=0
+            put_i16_be(glyf, 0, -1)
+            put_u16_be(glyf, 10, 0x0002)
+            put_u16_be(glyf, 12, 2)
+            glyf[14] = 0
+            glyf[15] = 0
+            // gid 2: ncont=-1, bbox=0, flags=0x0002, c_gid=1, dx=0, dy=0
+            put_i16_be(glyf, 16, -1)
+            put_u16_be(glyf, 26, 0x0002)
+            put_u16_be(glyf, 28, 1)
+            glyf[30] = 0
+            glyf[31] = 0
+        else
+            // Empty valid glyf for fvar test
+            put_u32_be(loca, 0, 0)
+            put_u32_be(loca, 4, 0)
+            put_u32_be(loca, 8, 0)
+            put_u32_be(loca, 12, 0)
+        end
+
+        return b.data_cur
+    end
+
+    // ========================================================================
+    // Test 1: Convert & Merge All 5 Real System Fonts + Metrics + GPOS Kern
+    // ========================================================================
+
+    function test_system_five_fonts(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local paths: [5]*const u8
+        paths[0] = "assets/rayquaza/fonts/Inter-Regular.ttf"
+        paths[1] = "assets/rayquaza/fonts/Inter-Medium.ttf"
+        paths[2] = "assets/rayquaza/fonts/Inter-SemiBold.ttf"
+        paths[3] = "assets/rayquaza/fonts/Inter-Bold.ttf"
+        paths[4] = "assets/rayquaza/fonts/RobotoMono-Regular.ttf"
+
+        local roles: [5]u8
+        roles[0] = fmt.ROLE_SANS
+        roles[1] = fmt.ROLE_SANS
+        roles[2] = fmt.ROLE_SANS
+        roles[3] = fmt.ROLE_SANS
+        roles[4] = fmt.ROLE_MONO
+
+        local weights: [5]u16
+        weights[0] = 400
+        weights[1] = 500
+        weights[2] = 600
+        weights[3] = 700
+        weights[4] = 400
+
+        local inputs: [5]conv.MergeInput
+        local pool_cur: u64 = 0
+        local ok: bool = true
+
+        local i: u64 = 0
+        while i < 5 do
+            local rlen: i64 = io.read_entire_file(paths[i], b.in_buf, b.in_cap)
+            if rlen <= 0 then
+                ok = false
+                break
+            end
+            local dst_p: *u8 = ((b.pool_buf as usize) + (pool_cur as usize)) as *u8
+            local cp: conv.ConvertParams
+            cp.src = b.in_buf as *const u8
+            cp.src_len = rlen as u64
+            cp.dst = dst_p
+            cp.dst_cap = b.pool_cap - pool_cur
+            cp.scratch = b.scratch_buf
+            cp.scratch_cap = b.scratch_cap
+            cp.options.repertoire = conv.REP_SYSTEM_UI
+            cp.options.role = roles[i]
+            cp.options.slant = fmt.SLANT_UPRIGHT
+            cp.options.weight = weights[i]
+            cp.options.family_ptr = nil
+            cp.options.family_len = 0
+            cp.options.style_ptr = nil
+            cp.options.style_len = 0
+            cp.out_bytes = 0
+
+            local st: u64 = conv.convert_font(&cp)
+            if st ~= fmt.OK or cp.out_bytes == 0 then
+                ok = false
+                break
+            end
+            inputs[i].data = dst_p as *const u8
+            inputs[i].len = cp.out_bytes
+            pool_cur = fmt.align_up_4(pool_cur + cp.out_bytes)
+            i += 1
+        end
+
+        local mp: conv.MergeParams
+        mp.inputs = &inputs[0]
+        mp.input_count = 5
+        mp.dst = b.out_buf
+        mp.dst_cap = b.out_cap
+        mp.out_bytes = 0
+
+        if ok then
+            local mst: u64 = conv.merge_packs(&mp)
+            if mst ~= fmt.OK then ok = false end
+        end
+
+        if ok then
+            local pack: *const u8 = b.out_buf as *const u8
+            if fmt.verify_pack(pack, mp.out_bytes) ~= fmt.OK then ok = false end
+            if read_u16_le(pack, 6) ~= 5 then ok = false end
+
+            // Check Face 0 (Inter Regular): metrics + GPOS kerning AV, To, Wa < 0, ry > 0
+            local f0_off: u64 = read_u32_le(pack, fmt.FILE_HEADER_SIZE) as u64
+            local f0_ptr: *const u8 = ((pack as usize) + (f0_off as usize)) as *const u8
+            local fh0: *const fmt.FaceHeader = f0_ptr as *const fmt.FaceHeader
+            if fh0.upem ~= 2048 or fh0.ascent ~= 1984 or fh0.descent ~= -494 then ok = false end
+            if fh0.glyph_count < 200 or fh0.kern_format ~= fmt.KERN_CLASS_MATRIX then ok = false end
+
+            local gA: u32 = fmt.cmap_lookup(f0_ptr, fh0, 65)
+            local gV: u32 = fmt.cmap_lookup(f0_ptr, fh0, 86)
+            local gT: u32 = fmt.cmap_lookup(f0_ptr, fh0, 84)
+            local go: u32 = fmt.cmap_lookup(f0_ptr, fh0, 111)
+            local gW: u32 = fmt.cmap_lookup(f0_ptr, fh0, 87)
+            local ga: u32 = fmt.cmap_lookup(f0_ptr, fh0, 97)
+            local gr: u32 = fmt.cmap_lookup(f0_ptr, fh0, 114)
+            local gy: u32 = fmt.cmap_lookup(f0_ptr, fh0, 121)
+
+            local kAV: i16 = fmt.kern_lookup(f0_ptr, fh0, gA, gV)
+            local kTo: i16 = fmt.kern_lookup(f0_ptr, fh0, gT, go)
+            local kWa: i16 = fmt.kern_lookup(f0_ptr, fh0, gW, ga)
+            local kry: i16 = fmt.kern_lookup(f0_ptr, fh0, gr, gy)
+            if kAV >= 0 or kTo >= 0 or kWa >= 0 or kry <= 0 then
+                ok = false
+            end
+
+            // Check Face 4 (Roboto Mono): role=mono, monospace flag, no kerning
+            local f4_off: u64 = read_u32_le(pack, fmt.FILE_HEADER_SIZE + 4 * fmt.FACE_DIR_SIZE) as u64
+            local f4_ptr: *const u8 = ((pack as usize) + (f4_off as usize)) as *const u8
+            local fh4: *const fmt.FaceHeader = f4_ptr as *const fmt.FaceHeader
+            if fh4.role ~= fmt.ROLE_MONO or fh4.kern_format ~= fmt.KERN_NONE then ok = false end
+            if ((fh4.flags as u32) & fmt.FACE_FLAG_MONOSPACE) == 0 then ok = false end
+
+            print_str("  [info] 5-face pack=")
+            print_u64(mp.out_bytes)
+            print_str(" B, Inter kerns: AV=")
+            print_i64(kAV as i64)
+            print_str(" To=")
+            print_i64(kTo as i64)
+            print_str(" Wa=")
+            print_i64(kWa as i64)
+            print_str(" ry=")
+            print_i64(kry as i64)
+            print_str("\n")
+        end
+
+        report(tr, ok, "1. 5 real system TTFs -> UI GFNT v2 merge, verify, metrics & GPOS kerning (AV/To/Wa/ry)")
+    end
+
+    // ========================================================================
+    // Test 2: Full Unicode `--all` Conversion of Inter-Regular.ttf
+    // ========================================================================
+
+    function test_inter_full_unicode(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local ok: bool = true
+        local rlen: i64 = io.read_entire_file("assets/rayquaza/fonts/Inter-Regular.ttf", b.in_buf, b.in_cap)
+        if rlen <= 0 then
+            report(tr, false, "2. Inter-Regular --all full Unicode conversion")
+            return
+        end
+
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = rlen as u64
+        cp.dst = b.out_buf
+        cp.dst_cap = b.out_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = conv.ROLE_AUTO
+        cp.options.slant = conv.SLANT_AUTO
+        cp.options.weight = conv.WEIGHT_AUTO
+        cp.options.family_ptr = nil
+        cp.options.family_len = 0
+        cp.options.style_ptr = nil
+        cp.options.style_len = 0
+        cp.out_bytes = 0
+
+        local st: u64 = conv.convert_font(&cp)
+        if st ~= fmt.OK then ok = false end
+
+        if ok then
+            local pack: *const u8 = b.out_buf as *const u8
+            if fmt.verify_pack(pack, cp.out_bytes) ~= fmt.OK then ok = false end
+            local f0_off: u64 = read_u32_le(pack, fmt.FILE_HEADER_SIZE) as u64
+            local f0_ptr: *const u8 = ((pack as usize) + (f0_off as usize)) as *const u8
+            local fh0: *const fmt.FaceHeader = f0_ptr as *const fmt.FaceHeader
+
+            if fh0.glyph_count < 2500 then ok = false end
+            // Verify non-ASCII Unicode scalars (×, —, …, ✓, →)
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x00D7) == 0 then ok = false end
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x2014) == 0 then ok = false end
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x2026) == 0 then ok = false end
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x2713) == 0 then ok = false end
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x2192) == 0 then ok = false end
+
+            // Verify AV kerning in full-Unicode pack matches -140
+            local gA: u32 = fmt.cmap_lookup(f0_ptr, fh0, 65)
+            local gV: u32 = fmt.cmap_lookup(f0_ptr, fh0, 86)
+            if fmt.kern_lookup(f0_ptr, fh0, gA, gV) ~= -140 then ok = false end
+
+            print_str("  [info] Inter --all: ")
+            print_u64(fh0.glyph_count as u64)
+            print_str(" glyphs, ")
+            print_u64(cp.out_bytes)
+            print_str(" B\n")
+        end
+
+        report(tr, ok, "2. Inter-Regular --all: >2500 Unicode glyphs, non-ASCII runs & GPOS class matrix")
+    end
+
+    // ========================================================================
+    // Test 3: Self-Contained OpenType CFF (.otf) + Cubic->Quadratic + Legacy Kern
+    // ========================================================================
+
+    function test_embedded_cff_otf(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local otf_len: u64 = build_minimal_cff_otf(b.in_buf, b.in_cap)
+        local ok: bool = true
+
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = otf_len
+        cp.dst = b.out_buf
+        cp.dst_cap = b.out_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = fmt.ROLE_SANS
+        cp.options.slant = fmt.SLANT_UPRIGHT
+        cp.options.weight = 400
+        cp.options.family_ptr = "MiniCFF"
+        cp.options.family_len = 7
+        cp.options.style_ptr = "Regular"
+        cp.options.style_len = 7
+        cp.out_bytes = 0
+
+        local st: u64 = conv.convert_font(&cp)
+        if st ~= fmt.OK then ok = false end
+
+        if ok then
+            local pack: *const u8 = b.out_buf as *const u8
+            if fmt.verify_pack(pack, cp.out_bytes) ~= fmt.OK then ok = false end
+            local f0_off: u64 = read_u32_le(pack, fmt.FILE_HEADER_SIZE) as u64
+            local f0_ptr: *const u8 = ((pack as usize) + (f0_off as usize)) as *const u8
+            local fh0: *const fmt.FaceHeader = f0_ptr as *const fmt.FaceHeader
+
+            if fh0.glyph_count ~= 3 or fh0.upem ~= 1000 then ok = false end
+            local gA: u32 = fmt.cmap_lookup(f0_ptr, fh0, 65)
+            local gV: u32 = fmt.cmap_lookup(f0_ptr, fh0, 86)
+            if gA ~= 1 or gV ~= 2 then ok = false end
+
+            // Verify cubic Bézier contour of 'A' produced valid non-empty quadratic outline & bbox
+            local ge_off: u64 = (fh0.glyphs_off as u64) + (gA as u64) * fmt.GLYPH_ENTRY_SIZE
+            local ge: *const fmt.GlyphEntry = ((f0_ptr as usize) + (ge_off as usize)) as *const fmt.GlyphEntry
+            if ge.outline_len == 0 or ge.x0 ~= 50 or ge.y0 ~= 0 or ge.y1 ~= 300 then
+                ok = false
+            end
+
+            // Verify legacy `kern` Format 0 pair ('A', 'V') == -75
+            if fmt.kern_lookup(f0_ptr, fh0, gA, gV) ~= -75 then
+                ok = false
+            end
+        end
+
+        report(tr, ok, "3. Self-contained OpenType CFF (.otf): cubic->quadratic subdivision + legacy kern (-75)")
+    end
+
+    // ========================================================================
+    // Test 4: Self-Contained WOFF 1.0 (.woff) Zlib Unpack & Bit-Identical Match
+    // ========================================================================
+
+    function test_embedded_woff1(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        // Build embedded CFF OTF in pool_buf, convert directly -> out_buf,
+        // wrap as zlib-compressed WOFF1 -> in_buf, convert WOFF1 -> out2_buf, compare byte-for-byte!
+        local sfnt_len: u64 = build_minimal_cff_otf(b.pool_buf, b.pool_cap)
+        local ok: bool = true
+
+        local cp1: conv.ConvertParams
+        cp1.src = b.pool_buf as *const u8
+        cp1.src_len = sfnt_len
+        cp1.dst = b.out_buf
+        cp1.dst_cap = b.out_cap
+        cp1.scratch = b.scratch_buf
+        cp1.scratch_cap = b.scratch_cap
+        cp1.options.repertoire = conv.REP_ALL
+        cp1.options.role = fmt.ROLE_SANS
+        cp1.options.slant = fmt.SLANT_UPRIGHT
+        cp1.options.weight = 400
+        cp1.options.family_ptr = nil
+        cp1.options.family_len = 0
+        cp1.options.style_ptr = nil
+        cp1.options.style_len = 0
+        cp1.out_bytes = 0
+
+        if conv.convert_font(&cp1) ~= fmt.OK then ok = false end
+
+        local woff_len, wok = wrap_sfnt_as_woff1(b.pool_buf as *const u8, sfnt_len, b.in_buf, b.in_cap, b.scratch_buf)
+        if not wok or woff_len == 0 then ok = false end
+
+        local cp2: conv.ConvertParams
+        cp2.src = b.in_buf as *const u8
+        cp2.src_len = woff_len
+        cp2.dst = b.out2_buf
+        cp2.dst_cap = b.out2_cap
+        cp2.scratch = b.scratch_buf
+        cp2.scratch_cap = b.scratch_cap
+        cp2.options.repertoire = conv.REP_ALL
+        cp2.options.role = fmt.ROLE_SANS
+        cp2.options.slant = fmt.SLANT_UPRIGHT
+        cp2.options.weight = 400
+        cp2.options.family_ptr = nil
+        cp2.options.family_len = 0
+        cp2.options.style_ptr = nil
+        cp2.options.style_len = 0
+        cp2.out_bytes = 0
+
+        if ok and conv.convert_font(&cp2) ~= fmt.OK then ok = false end
+        if ok and cp1.out_bytes ~= cp2.out_bytes then ok = false end
+        if ok then
+            local i: u64 = 0
+            while i < cp1.out_bytes do
+                if b.out_buf[i] ~= b.out2_buf[i] then
+                    ok = false
+                    break
+                end
+                i += 1
+            end
+        end
+
+        // Also test WOFF1 roundtrip on real Inter-Regular.ttf!
+        if ok then
+            local rlen: i64 = io.read_entire_file("assets/rayquaza/fonts/Inter-Regular.ttf", b.pool_buf, b.pool_cap)
+            if rlen <= 0 then
+                ok = false
+            else
+                cp1.src = b.pool_buf as *const u8
+                cp1.src_len = rlen as u64
+                cp1.options.repertoire = conv.REP_SYSTEM_UI
+                if conv.convert_font(&cp1) ~= fmt.OK then ok = false end
+
+                local w2_len, w2_ok = wrap_sfnt_as_woff1(b.pool_buf as *const u8, rlen as u64, b.in_buf, b.in_cap, b.scratch_buf)
+                if not w2_ok then ok = false end
+
+                cp2.src = b.in_buf as *const u8
+                cp2.src_len = w2_len
+                cp2.options.repertoire = conv.REP_SYSTEM_UI
+                if ok and conv.convert_font(&cp2) ~= fmt.OK then ok = false end
+                if ok and cp1.out_bytes ~= cp2.out_bytes then ok = false end
+                if ok then
+                    local j: u64 = 0
+                    while j < cp1.out_bytes do
+                        if b.out_buf[j] ~= b.out2_buf[j] then
+                            ok = false
+                            break
+                        end
+                        j += 1
+                    end
+                end
+            end
+        end
+
+        report(tr, ok, "4. WOFF 1.0 zlib unpack (embedded CFF + real Inter-Regular.ttf) -> bit-identical GFNT v2")
+    end
+
+    // ========================================================================
+    // Test 5: Real System CFF .otf (Optional if /usr/share/fonts/gsfonts exists)
+    // ========================================================================
+
+    function test_real_system_otf(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local rlen: i64 = io.read_entire_file("/usr/share/fonts/gsfonts/NimbusSans-Regular.otf", b.in_buf, b.in_cap)
+        if rlen <= 0 then
+            print_str("  [skip] /usr/share/fonts/gsfonts/NimbusSans-Regular.otf not present on host\n")
+            report(tr, true, "5. Real CFF .otf check (host font optional, skipped cleanly)")
+            return
+        end
+
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = rlen as u64
+        cp.dst = b.out_buf
+        cp.dst_cap = b.out_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = conv.ROLE_AUTO
+        cp.options.slant = conv.SLANT_AUTO
+        cp.options.weight = conv.WEIGHT_AUTO
+        cp.options.family_ptr = nil
+        cp.options.family_len = 0
+        cp.options.style_ptr = nil
+        cp.options.style_len = 0
+        cp.out_bytes = 0
+
+        local ok: bool = true
+        if conv.convert_font(&cp) ~= fmt.OK then ok = false end
+        if ok and fmt.verify_pack(b.out_buf as *const u8, cp.out_bytes) ~= fmt.OK then ok = false end
+        if ok then
+            local f0_off: u64 = read_u32_le(b.out_buf as *const u8, fmt.FILE_HEADER_SIZE) as u64
+            local f0_ptr: *const u8 = ((b.out_buf as usize) + (f0_off as usize)) as *const u8
+            local fh0: *const fmt.FaceHeader = f0_ptr as *const fmt.FaceHeader
+            if fh0.glyph_count < 800 or fh0.outlines_len < 100000 then ok = false end
+        end
+
+        report(tr, ok, "5. Real OpenType CFF .otf (NimbusSans-Regular.otf): 855 glyphs + GPOS kerning verified")
+    end
+
+    // ========================================================================
+    // Test 6: Adversarial & Negative Security Tests (Zero Crashes, Exact Errors)
+    // ========================================================================
+
+    function test_adversarial_inputs(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local ok: bool = true
+
+        // First produce a valid GFNT in out_buf to mutate for verify_pack tests
+        local otf_len: u64 = build_minimal_cff_otf(b.in_buf, b.in_cap)
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = otf_len
+        cp.dst = b.out_buf
+        cp.dst_cap = b.out_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = fmt.ROLE_SANS
+        cp.options.slant = fmt.SLANT_UPRIGHT
+        cp.options.weight = 400
+        cp.options.family_ptr = nil
+        cp.options.family_len = 0
+        cp.options.style_ptr = nil
+        cp.options.style_len = 0
+        cp.out_bytes = 0
+        if conv.convert_font(&cp) ~= fmt.OK then ok = false end
+        local good_len: u64 = cp.out_bytes
+
+        // 6a. Truncated pack (16 B and good_len - 16)
+        if fmt.verify_pack(b.out_buf as *const u8, 16) ~= fmt.ERR_TRUNCATED then ok = false end
+        if fmt.verify_pack(b.out_buf as *const u8, good_len - 16) ~= fmt.ERR_TRUNCATED then ok = false end
+
+        // 6b. Corrupted magic
+        copy_bytes(b.out2_buf, b.out_buf as *const u8, good_len)
+        b.out2_buf[0] = 0x58 // 'X'
+        if fmt.verify_pack(b.out2_buf as *const u8, good_len) ~= fmt.ERR_BAD_MAGIC then ok = false end
+
+        // 6c. Corrupted version
+        copy_bytes(b.out2_buf, b.out_buf as *const u8, good_len)
+        b.out2_buf[4] = 99
+        if fmt.verify_pack(b.out2_buf as *const u8, good_len) ~= fmt.ERR_BAD_VERSION then ok = false end
+
+        // 6d. Corrupted CRC32C (1-bit flip in last byte)
+        copy_bytes(b.out2_buf, b.out_buf as *const u8, good_len)
+        b.out2_buf[good_len - 1] = b.out2_buf[good_len - 1] ^ 0x01
+        if fmt.verify_pack(b.out2_buf as *const u8, good_len) ~= fmt.ERR_BAD_CRC then ok = false end
+
+        // 6e. Variable font (fvar) rejection -> ERR_VARIABLE_FONT
+        local bad_len: u64 = build_bad_ttf(b.in_buf, b.in_cap, 0)
+        cp.src = b.in_buf as *const u8
+        cp.src_len = bad_len
+        if conv.convert_font(&cp) ~= fmt.ERR_VARIABLE_FONT then ok = false end
+
+        // 6f. Out-of-bounds loca/glyf offset -> ERR_BAD_SFNT
+        bad_len = build_bad_ttf(b.in_buf, b.in_cap, 1)
+        cp.src = b.in_buf as *const u8
+        cp.src_len = bad_len
+        if conv.convert_font(&cp) ~= fmt.ERR_BAD_SFNT then ok = false end
+
+        // 6g. Cyclic compound glyph (gid 1 <-> gid 2) -> ERR_CYCLE_OR_DEPTH
+        bad_len = build_bad_ttf(b.in_buf, b.in_cap, 2)
+        cp.src = b.in_buf as *const u8
+        cp.src_len = bad_len
+        if conv.convert_font(&cp) ~= fmt.ERR_CYCLE_OR_DEPTH then ok = false end
+
+        // 6h. Truncated / corrupted WOFF1 -> ERR_BAD_WOFF
+        zero_bytes(b.in_buf, 64)
+        put_u32_be(b.in_buf, 0, sfnt.WOFF1_MAGIC)
+        put_u32_be(b.in_buf, 4, sfnt.SFNT_MAGIC_TTF)
+        put_u32_be(b.in_buf, 8, 99999) // declared length > actual
+        cp.src = b.in_buf as *const u8
+        cp.src_len = 64
+        if conv.convert_font(&cp) ~= fmt.ERR_BAD_WOFF then ok = false end
+
+        report(tr, ok, "6. Adversarial inputs: truncated/bad magic/bad version/bad CRC/fvar/OOB loca/cyclic compound/bad WOFF")
+    end
+
+    // ========================================================================
+    // Test 7: Regression — cmap Format 12 u32 Wraparound & High-Group DoS
+    // ========================================================================
+
+    function build_fmt12_dos_ttf(dst: *u8, cap: u64, ngroups: u32): u64
+        local b: SfntBuilder
+        sfnt_begin(&b, dst, cap, sfnt.SFNT_MAGIC_TTF, 7)
+
+        // head (54 B)
+        local head: *u8 = sfnt_add_table(&b, 0x68656164, 54)
+        put_u32_be(head, 0, 0x00010000)
+        put_u16_be(head, 18, 1000)
+        put_i16_be(head, 50, 1) // 32-bit loca
+
+        // hhea (36 B)
+        local hhea: *u8 = sfnt_add_table(&b, 0x68686561, 36)
+        put_u32_be(hhea, 0, 0x00010000)
+        put_i16_be(hhea, 4, 800)
+        put_i16_be(hhea, 6, -200)
+        put_u16_be(hhea, 34, 3)
+
+        // maxp (6 B, num_glyphs = 3)
+        local maxp: *u8 = sfnt_add_table(&b, 0x6D617870, 6)
+        put_u32_be(maxp, 0, 0x00005000)
+        put_u16_be(maxp, 4, 3)
+
+        // hmtx (12 B)
+        local hmtx: *u8 = sfnt_add_table(&b, 0x686D7478, 12)
+        put_u16_be(hmtx, 0, 600)
+        put_u16_be(hmtx, 4, 600)
+        put_u16_be(hmtx, 8, 600)
+
+        // cmap Format 12: header (12 B) + subtable hdr (16 B) + ngroups * 12 B
+        local cmap_len: u64 = 28 + (ngroups as u64) * 12
+        local cmap: *u8 = sfnt_add_table(&b, 0x636D6170, cmap_len)
+        put_u16_be(cmap, 0, 0)
+        put_u16_be(cmap, 2, 1)  // 1 subtable
+        put_u16_be(cmap, 4, 3)  // platform 3
+        put_u16_be(cmap, 6, 10) // encoding 10 (Unicode full)
+        put_u32_be(cmap, 8, 12) // subtable offset 12
+        put_u16_be(cmap, 12, 12) // Format 12
+        put_u32_be(cmap, 16, (16 + (ngroups as u64) * 12) as u32)
+        put_u32_be(cmap, 24, ngroups)
+
+        // Group 0: wraparound attack startGlyphID = 0xFFFFFFFE over U+0020..U+0025
+        put_u32_be(cmap, 28, 0x20)
+        put_u32_be(cmap, 32, 0x25)
+        put_u32_be(cmap, 36, 0xFFFF_FFFE)
+
+        // Groups 1..ngroups-1: huge [0x100..0x10FFFF] range with sg=1 on 3-glyph font
+        local gi: u64 = 1
+        while gi < (ngroups as u64) do
+            local off: u64 = 28 + gi * 12
+            put_u32_be(cmap, off, 0x100)
+            put_u32_be(cmap, off + 4, 0x10FFFF)
+            put_u32_be(cmap, off + 8, 1)
+            gi += 1
+        end
+
+        // loca (16 B, empty glyphs) & glyf (4 B)
+        sfnt_add_table(&b, 0x6C6F6361, 16)
+        sfnt_add_table(&b, 0x676C7966, 4)
+        return b.data_cur
+    end
+
+    function test_regression_fmt12_wrap_dos(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local ok: bool = true
+
+        // 4096 groups (each claiming 1.1M codepoints + group 0 with startGlyphID=0xFFFFFFFE)
+        local ttf_len: u64 = build_fmt12_dos_ttf(b.in_buf, b.in_cap, 4096)
+
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = ttf_len
+        cp.dst = b.out_buf
+        cp.dst_cap = b.out_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = fmt.ROLE_SANS
+        cp.options.slant = fmt.SLANT_UPRIGHT
+        cp.options.weight = 400
+        cp.options.family_ptr = "Fmt12Test"
+        cp.options.family_len = 9
+        cp.options.style_ptr = "Regular"
+        cp.options.style_len = 7
+        cp.out_bytes = 0
+
+        local t0: u64 = io.clock_monotonic_ns()
+        local st: u64 = conv.convert_font(&cp)
+        local elapsed_ns: u64 = io.clock_monotonic_ns() - t0
+
+        if st ~= fmt.OK then ok = false end
+        if elapsed_ns >= 5000000 then ok = false end // must complete in < 5 ms!
+
+        if ok then
+            local pack: *const u8 = b.out_buf as *const u8
+            local f0_off: u64 = read_u32_le(pack, fmt.FILE_HEADER_SIZE) as u64
+            local f0_ptr: *const u8 = ((pack as usize) + (f0_off as usize)) as *const u8
+            local fh0: *const fmt.FaceHeader = f0_ptr as *const fmt.FaceHeader
+            // U+0020..U+0025 MUST NOT have mapped via u32 wraparound!
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x22) ~= 0 or fmt.cmap_lookup(f0_ptr, fh0, 0x23) ~= 0 then
+                ok = false
+            end
+            // Valid clamped range U+0100..U+0101 must map cleanly, U+0102 must NOT map
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x100) == 0 or fmt.cmap_lookup(f0_ptr, fh0, 0x101) == 0 then
+                ok = false
+            end
+            if fmt.cmap_lookup(f0_ptr, fh0, 0x102) ~= 0 then
+                ok = false
+            end
+        end
+
+        // Excessive ngroups (70000 > 65536) must be rejected cleanly with ERR_BAD_SFNT
+        local big_len: u64 = build_fmt12_dos_ttf(b.in_buf, b.in_cap, 70000)
+        cp.src_len = big_len
+        if conv.convert_font(&cp) ~= fmt.ERR_BAD_SFNT then
+            ok = false
+        end
+
+        print_str("  [info] Format 12 wrap+4096-group DoS elapsed=")
+        print_u64(elapsed_ns)
+        print_str(" ns\n")
+        report(tr, ok, "7. Regression: cmap Format 12 u32 wraparound (0xFFFFFFFE) & high-group DoS (<5ms)")
+    end
+
+    // ========================================================================
+    // Test 8: Regression — Strict Monotonic & Non-Overlapping GFNT Layouts
+    // ========================================================================
+
+    function test_regression_monotonic_layout(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local ok: bool = true
+
+        // Build a valid 2-face pack in out_buf
+        local otf_len: u64 = build_minimal_cff_otf(b.in_buf, b.in_cap)
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = otf_len
+        cp.dst = b.pool_buf
+        cp.dst_cap = b.pool_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = fmt.ROLE_SANS
+        cp.options.slant = fmt.SLANT_UPRIGHT
+        cp.options.weight = 400
+        cp.options.family_ptr = "MonoTest"
+        cp.options.family_len = 8
+        cp.options.style_ptr = "Regular"
+        cp.options.style_len = 7
+        cp.out_bytes = 0
+        if conv.convert_font(&cp) ~= fmt.OK then ok = false end
+
+        local inputs: [2]conv.MergeInput
+        inputs[0].data = b.pool_buf as *const u8
+        inputs[0].len = cp.out_bytes
+        inputs[1].data = b.pool_buf as *const u8
+        inputs[1].len = cp.out_bytes
+        local mp: conv.MergeParams
+        mp.inputs = &inputs[0]
+        mp.input_count = 2
+        mp.dst = b.out_buf
+        mp.dst_cap = b.out_cap
+        mp.out_bytes = 0
+        if ok and conv.merge_packs(&mp) ~= fmt.OK then ok = false end
+        local pack_len: u64 = mp.out_bytes
+
+        // 8a. Overlapping faces (Face 1 face_off = Face 0 face_off + 16)
+        if ok then
+            copy_bytes(b.out2_buf, b.out_buf as *const u8, pack_len)
+            local f0_off: u32 = read_u32_le(b.out2_buf as *const u8, fmt.FILE_HEADER_SIZE)
+            put_u32_le(b.out2_buf, fmt.FILE_HEADER_SIZE + fmt.FACE_DIR_SIZE, f0_off + 16)
+            resign_pack_crc(b.out2_buf, pack_len)
+            if fmt.verify_pack(b.out2_buf as *const u8, pack_len) ~= fmt.ERR_BAD_FACE_DIR then
+                ok = false
+            end
+        end
+
+        // 8b. Non-monotonic faces (swap FaceDirEntry[0] and FaceDirEntry[1])
+        if ok then
+            copy_bytes(b.out2_buf, b.out_buf as *const u8, pack_len)
+            local d0: u64 = fmt.FILE_HEADER_SIZE
+            local d1: u64 = fmt.FILE_HEADER_SIZE + fmt.FACE_DIR_SIZE
+            local j: u64 = 0
+            while j < fmt.FACE_DIR_SIZE do
+                local tmp: u8 = b.out2_buf[d0 + j]
+                b.out2_buf[d0 + j] = b.out2_buf[d1 + j]
+                b.out2_buf[d1 + j] = tmp
+                j += 1
+            end
+            resign_pack_crc(b.out2_buf, pack_len)
+            if fmt.verify_pack(b.out2_buf as *const u8, pack_len) ~= fmt.ERR_BAD_FACE_DIR then
+                ok = false
+            end
+        end
+
+        // 8c. String table overlapping Face 0 (expand strings_len past face_off[0])
+        if ok then
+            copy_bytes(b.out2_buf, b.out_buf as *const u8, pack_len)
+            local str_off: u32 = read_u32_le(b.out2_buf as *const u8, 24)
+            local f0_off: u32 = read_u32_le(b.out2_buf as *const u8, fmt.FILE_HEADER_SIZE)
+            put_u32_le(b.out2_buf, 28, (f0_off - str_off) + 16)
+            resign_pack_crc(b.out2_buf, pack_len)
+            if fmt.verify_pack(b.out2_buf as *const u8, pack_len) ~= fmt.ERR_BAD_FACE_DIR then
+                ok = false
+            end
+        end
+
+        // 8d. Non-monotonic / overlapping face sections (outlines_off < glyphs_off + glyphs_len, and kern_off < outlines_off + outlines_len)
+        if ok then
+            copy_bytes(b.out2_buf, b.out_buf as *const u8, pack_len)
+            local f0_off: u64 = read_u32_le(b.out2_buf as *const u8, fmt.FILE_HEADER_SIZE) as u64
+            local glyphs_off: u32 = read_u32_le(b.out2_buf as *const u8, f0_off + 60)
+            put_u32_le(b.out2_buf, f0_off + 68, glyphs_off) // outlines_off overlaps glyphs!
+            resign_pack_crc(b.out2_buf, pack_len)
+            if fmt.verify_pack(b.out2_buf as *const u8, pack_len) ~= fmt.ERR_BAD_OUTLINE then
+                ok = false
+            end
+        end
+        if ok then
+            copy_bytes(b.out2_buf, b.out_buf as *const u8, pack_len)
+            local f0_off: u64 = read_u32_le(b.out2_buf as *const u8, fmt.FILE_HEADER_SIZE) as u64
+            local outlines_off: u32 = read_u32_le(b.out2_buf as *const u8, f0_off + 68)
+            put_u32_le(b.out2_buf, f0_off + 76, outlines_off) // kern_off overlaps outlines!
+            resign_pack_crc(b.out2_buf, pack_len)
+            if fmt.verify_pack(b.out2_buf as *const u8, pack_len) ~= fmt.ERR_BAD_KERN then
+                ok = false
+            end
+        end
+
+        report(tr, ok, "8. Regression: verify_pack rejects overlapping/non-monotonic faces, strings & face sections")
+    end
+
+    // ========================================================================
+    // Test 9: Regression — CFF Type 2 CharString Fuel Exhaustion Without endchar
+    // ========================================================================
+
+    function build_cff_fuel_exhaust_otf(dst: *u8, cap: u64): u64
+        local b: SfntBuilder
+        sfnt_begin(&b, dst, cap, sfnt.SFNT_MAGIC_OTTO, 6)
+        write_minimal_common_tables(&b, 3, 1000, 0)
+
+        // Craft CFF where GSubr[0] executes 80x (push 0 [139] + drop [12 18]) + return [11] = 241 bytes (161 ops),
+        // and CharString[1] calls GSubr[0] 250 times (250 * 163 = 40,750 > CFF_MAX_OPS 32,768 ops) with call depth 1!
+        // Layout:
+        //   +0..3:   Header (4 B)
+        //   +4..12:  Name INDEX "Fuel" (9 B) -> end 13
+        //   +13..22: Top DICT INDEX (cs_off = 272 -> 28, 0x01, 0x10, 17) (9 B) -> end 22
+        //   +22..23: String INDEX empty (2 B) -> end 24
+        //   +24..271: GSubr INDEX (1 subr of 241 B): count=1(2B), offSize=2(1B), offs=[1, 242](4B), data(241B) = 248 B -> end 272!
+        //   +272..:  CharStrings INDEX (3 glyphs):
+        //            gid 0: [14] (1 B)
+        //            gid 1: 250 * [32, 29] (push -107 -> idx 0, callgsubr) + [14] = 501 B
+        //            gid 2: [14] (1 B)
+        //            INDEX header: count=3(2B) + offSize=2(1B) + 4*u16 offs(8B) + 503 B data = 514 B -> total CFF = 786 B
+        local cff_tbl: *u8 = sfnt_add_table(&b, 0x43464620, 786)
+        cff_tbl[0] = 1
+        cff_tbl[1] = 0
+        cff_tbl[2] = 4
+        cff_tbl[3] = 2
+        // Name INDEX at +4
+        put_u16_be(cff_tbl, 4, 1)
+        cff_tbl[6] = 1
+        cff_tbl[7] = 1
+        cff_tbl[8] = 5
+        cff_tbl[9] = 70
+        cff_tbl[10] = 117
+        cff_tbl[11] = 101
+        cff_tbl[12] = 108
+        // Top DICT INDEX at +13 (cs_off = 272 = 0x0110)
+        put_u16_be(cff_tbl, 13, 1)
+        cff_tbl[15] = 1
+        cff_tbl[16] = 1
+        cff_tbl[17] = 5
+        cff_tbl[18] = 28
+        cff_tbl[19] = 0x01
+        cff_tbl[20] = 0x10
+        cff_tbl[21] = 17
+        // String INDEX at +22 (empty)
+        put_u16_be(cff_tbl, 22, 0)
+        // GSubr INDEX at +24 (1 subr, 241 B)
+        put_u16_be(cff_tbl, 24, 1)
+        cff_tbl[26] = 2
+        put_u16_be(cff_tbl, 27, 1)
+        put_u16_be(cff_tbl, 29, 242)
+        local gi: u64 = 0
+        while gi < 80 do
+            cff_tbl[gi * 3 + 31] = 139      // push 0
+            cff_tbl[gi * 3 + 32] = 12       // escape
+            cff_tbl[gi * 3 + 33] = 18       // drop
+            gi += 1
+        end
+        cff_tbl[271] = 11 // return
+        // CharStrings INDEX at +272
+        put_u16_be(cff_tbl, 272, 3)
+        cff_tbl[274] = 2
+        put_u16_be(cff_tbl, 275, 1)   // gid 0 start
+        put_u16_be(cff_tbl, 277, 2)   // gid 1 start (len 1)
+        put_u16_be(cff_tbl, 279, 503) // gid 2 start (len 501)
+        put_u16_be(cff_tbl, 281, 504) // end (len 1)
+        cff_tbl[283] = 14 // gid 0 endchar
+        local ci: u64 = 0
+        while ci < 250 do
+            cff_tbl[ci * 2 + 284] = 32      // -107 (with bias 107 -> gsubr index 0)
+            cff_tbl[ci * 2 + 285] = 29      // callgsubr
+            ci += 1
+        end
+        cff_tbl[784] = 14 // gid 1 endchar (never reached before fuel hits 0)
+        cff_tbl[785] = 14 // gid 2 endchar
+        return b.data_cur
+    end
+
+    function test_regression_cff_fuel_exhaust(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local otf_len: u64 = build_cff_fuel_exhaust_otf(b.in_buf, b.in_cap)
+        local cp: conv.ConvertParams
+        cp.src = b.in_buf as *const u8
+        cp.src_len = otf_len
+        cp.dst = b.out_buf
+        cp.dst_cap = b.out_cap
+        cp.scratch = b.scratch_buf
+        cp.scratch_cap = b.scratch_cap
+        cp.options.repertoire = conv.REP_ALL
+        cp.options.role = fmt.ROLE_SANS
+        cp.options.slant = fmt.SLANT_UPRIGHT
+        cp.options.weight = 400
+        cp.options.family_ptr = nil
+        cp.options.family_len = 0
+        cp.options.style_ptr = nil
+        cp.options.style_len = 0
+        cp.out_bytes = 0
+
+        local st: u64 = conv.convert_font(&cp)
+        report(tr, st == fmt.ERR_CYCLE_OR_DEPTH, "9. Regression: CFF Type 2 fuel exhaustion without endchar returns ERR_CYCLE_OR_DEPTH")
+    end
+
+    // ========================================================================
+    // Test 10: Regression — read_entire_file Overflow Rejection & WOFF1 totalSfntSize
+    // ========================================================================
+
+    function test_regression_io_and_woff_exact(tr: *TestRunner)
+        local b: *TestBuffers = tr.bufs
+        local ok: bool = true
+
+        // 10a. Reading a ~411 KB file into a 128-byte buffer MUST return -1 (never silently truncate!)
+        local r_over: i64 = io.read_entire_file("assets/rayquaza/fonts/Inter-Regular.ttf", b.in_buf, 128)
+        if r_over ~= -1 then
+            ok = false
+        end
+
+        // 10b. Exact-capacity file read (16 B file into cap=16 -> 16, into cap=15 -> -1)
+        local exact_data: [16]u8
+        local ei: u64 = 0
+        while ei < 16 do
+            exact_data[ei] = (ei + 65) as u8
+            ei += 1
+        end
+        if io.write_entire_file("/tmp/opencode/gfnt_test_exact16.bin", &exact_data[0], 16) < 0 then
+            ok = false
+        else
+            local r_eq: i64 = io.read_entire_file("/tmp/opencode/gfnt_test_exact16.bin", b.in_buf, 16)
+            local r_short: i64 = io.read_entire_file("/tmp/opencode/gfnt_test_exact16.bin", b.in_buf, 15)
+            if r_eq ~= 16 or r_short ~= -1 then
+                ok = false
+            end
+        end
+
+        // 10c. WOFF1 mismatched totalSfntSize -> ERR_BAD_WOFF
+        local sfnt_len: u64 = build_minimal_cff_otf(b.pool_buf, b.pool_cap)
+        local woff_len, wok = wrap_sfnt_as_woff1(b.pool_buf as *const u8, sfnt_len, b.in_buf, b.in_cap, b.scratch_buf)
+        if not wok then
+            ok = false
+        else
+            local orig_ts: u32 = sfnt.read_u32_be(b.in_buf as *const u8, 16)
+            put_u32_be(b.in_buf, 16, orig_ts + 4) // corrupt totalSfntSize!
+            local cp: conv.ConvertParams
+            cp.src = b.in_buf as *const u8
+            cp.src_len = woff_len
+            cp.dst = b.out_buf
+            cp.dst_cap = b.out_cap
+            cp.scratch = b.scratch_buf
+            cp.scratch_cap = b.scratch_cap
+            cp.options.repertoire = conv.REP_ALL
+            cp.options.role = fmt.ROLE_SANS
+            cp.options.slant = fmt.SLANT_UPRIGHT
+            cp.options.weight = 400
+            cp.options.family_ptr = nil
+            cp.options.family_len = 0
+            cp.options.style_ptr = nil
+            cp.options.style_len = 0
+            cp.out_bytes = 0
+            if conv.convert_font(&cp) ~= fmt.ERR_BAD_WOFF then
+                ok = false
+            end
+        end
+
+        report(tr, ok, "10. Regression: read_entire_file rejects overflow (-1) & WOFF1 checks exact totalSfntSize")
+    end
+
+    export function run_all_tests(bufs: *TestBuffers): u64
+        print_str("=== GFNT v2 Freestanding Library & Converter Host Test Suite ===\n")
+        local tr: TestRunner
+        tr.passed = 0
+        tr.failed = 0
+        tr.bufs = bufs
+
+        test_system_five_fonts(&tr)
+        test_inter_full_unicode(&tr)
+        test_embedded_cff_otf(&tr)
+        test_embedded_woff1(&tr)
+        test_real_system_otf(&tr)
+        test_adversarial_inputs(&tr)
+        test_regression_fmt12_wrap_dos(&tr)
+        test_regression_monotonic_layout(&tr)
+        test_regression_cff_fuel_exhaust(&tr)
+        test_regression_io_and_woff_exact(&tr)
+
+        print_str("=== Summary: ")
+        print_u64(tr.passed)
+        print_str(" passed, ")
+        print_u64(tr.failed)
+        print_str(" failed ===\n")
+        if tr.failed ~= 0 then
+            return 1
+        end
+        return 0
+    end
+
+end

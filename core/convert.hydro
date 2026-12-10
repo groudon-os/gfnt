@@ -1,0 +1,1554 @@
+// user/gfnt/core/convert.hydro — Freestanding Dual-Arch GFNT v2 Converter, Typographic Analyzer & Pack Merger
+// Supports: TrueType (.ttf), OpenType CFF (.otf), WOFF 1.0 (.woff) -> canonical verified GFNT v2 (.gfnt).
+// Zero libc, zero global mutable state, zero FP/SIMD (--no-simd).
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/gfnt/core/convert.hydro -o user/gfnt/core/convert.asm
+
+import "user/gfnt/core/format.hydro" as fmt
+import "user/gfnt/core/sfnt.hydro" as sfnt
+import "user/gfnt/core/cff.hydro" as cff
+
+export const REP_ALL: u32       = 0
+export const REP_SYSTEM_UI: u32 = 1
+
+export const ROLE_AUTO: u8      = 255
+export const SLANT_AUTO: u8     = 255
+export const WEIGHT_AUTO: u16   = 0
+
+export const RECOMMENDED_SCRATCH_BYTES: u64 = 16 * 1024 * 1024
+
+export struct ConvertOptions
+    repertoire: u32
+    role:       u8
+    slant:      u8
+    weight:     u16
+    family_ptr: *const u8
+    family_len: u64
+    style_ptr:  *const u8
+    style_len:  u64
+end
+const assert(sizeof(ConvertOptions) == 40)
+
+export struct ConvertParams
+    src:         *const u8
+    src_len:     u64
+    dst:         *u8
+    dst_cap:     u64
+    scratch:     *u8
+    scratch_cap: u64
+    options:     ConvertOptions
+    out_bytes:   u64
+end
+const assert(sizeof(ConvertParams) == 96)
+
+export struct MergeInput
+    data: *const u8
+    len:  u64
+end
+const assert(sizeof(MergeInput) == 16)
+
+export struct MergeParams
+    inputs:      *const MergeInput
+    input_count: u64
+    dst:         *u8
+    dst_cap:     u64
+    out_bytes:   u64
+end
+const assert(sizeof(MergeParams) == 40)
+
+struct ScratchArena
+    base: *u8
+    cur:  u64
+    cap:  u64
+end
+
+struct EdgeRun
+    y:   i32
+    len: i32
+end
+
+struct OutlineWork
+    points:       [512]fmt.OutlinePoint
+    contour_lens: [64]u16
+end
+
+struct KernClassWork
+    class_left:  [65536]u8
+    class_right: [65536]u8
+    row_start:   [65536]u32
+    row_len:     [65536]u32
+    left_rep:    [256]u32
+    left_hash:   [256]u64
+    right_rep:   [256]u32
+    right_hash:  [256]u64
+    matrix:      [65536]i16 // max 255 * 255 = 65025
+end
+
+region text
+
+    // ========================================================================
+    // Arena & Low-Level Little-Endian Byte Helpers
+    // ========================================================================
+
+    function arena_align8(v: u64): u64
+        local mask: u64 = 0xFFFF_FFFF_FFFF_FFF8
+        return (v + 7) & mask
+    end
+
+    function arena_alloc(a: *ScratchArena, bytes: u64): (*u8, bool)
+        local off: u64 = arena_align8(a.cur)
+        if off > a.cap or bytes > (a.cap - off) then
+            return nil, false
+        end
+        a.cur = off + bytes
+        return ((a.base as usize) + (off as usize)) as *u8, true
+    end
+
+    function copy_bytes(dst: *u8, src: *const u8, n: u64)
+        local i: u64 = 0
+        while i < n do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    function zero_bytes(dst: *u8, n: u64)
+        local i: u64 = 0
+        while i < n do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    function write_u16_le(dst: *u8, off: u64, val: u16)
+        dst[off] = (val & 0xFF) as u8
+        dst[off + 1] = (val >> 8) as u8
+    end
+
+    function write_i16_le(dst: *u8, off: u64, val: i16)
+        write_u16_le(dst, off, val as u16)
+    end
+
+    function write_u32_le(dst: *u8, off: u64, val: u32)
+        dst[off] = (val & 0xFF) as u8
+        dst[off + 1] = ((val >> 8) & 0xFF) as u8
+        dst[off + 2] = ((val >> 16) & 0xFF) as u8
+        dst[off + 3] = (val >> 24) as u8
+    end
+
+    function read_u16_le(src: *const u8, off: u64): u16
+        local b0: u32 = src[off] as u32
+        local b1: u32 = src[off + 1] as u32
+        return (b0 | (b1 << 8)) as u16
+    end
+
+    function read_u32_le(src: *const u8, off: u64): u32
+        local b0: u32 = src[off] as u32
+        local b1: u32 = src[off + 1] as u32
+        local b2: u32 = src[off + 2] as u32
+        local b3: u32 = src[off + 3] as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    end
+
+    // ========================================================================
+    // System UI Repertoire Filter (Matches tools/mkfonts.py + Box Drawing / UI)
+    // ========================================================================
+
+    function is_system_ui_codepoint(cp: u32): bool
+        // Printable ASCII
+        if cp >= 0x20 and cp <= 0x7E then
+            return true
+        end
+        // Latin-1 Supplement (includes '×' U+00D7, accented Western European)
+        if cp >= 0xA0 and cp <= 0xFF then
+            return true
+        end
+        // Box drawing & Block elements (for Terminal / TUI)
+        if cp >= 0x2500 and cp <= 0x259F then
+            return true
+        end
+        // Geometric UI shapes (arrows, triangles, circles, squares)
+        if cp >= 0x25A0 and cp <= 0x25CF then
+            return true
+        end
+        // Arrows (← ↑ → ↓ ↔ ↕)
+        if cp >= 0x2190 and cp <= 0x2199 then
+            return true
+        end
+        // General punctuation (– — ‘ ’ “ ” • … ‹ › ‰)
+        if cp == 0x2013 or cp == 0x2014 or cp == 0x2018 or cp == 0x2019
+            or cp == 0x201C or cp == 0x201D or cp == 0x2022 or cp == 0x2026
+            or cp == 0x2030 or cp == 0x2039 or cp == 0x203A then
+            return true
+        end
+        // Math / currency / Pantheon UI symbols matching mkfonts.py
+        if cp == 0x02B8 or cp == 0x03C0 or cp == 0x207B or cp == 0x2080 or cp == 0x2081
+            or cp == 0x20AC or cp == 0x2122 or cp == 0x2212 or cp == 0x221A
+            or cp == 0x2318 or cp == 0x26A0 or cp == 0x2713 or cp == 0x2715
+            or cp == 0x2717 or cp == 0x276E or cp == 0x276F then
+            return true
+        end
+        return false
+    end
+
+    // ========================================================================
+    // Stable Iterative Bottom-Up Merge Sorts (O(N log N), Zero Recursion)
+    // ========================================================================
+
+    function copy_cmap_entry(dst: *sfnt.CmapEntry, src: *const sfnt.CmapEntry)
+        dst.codepoint = src.codepoint
+        dst.orig_gid = src.orig_gid
+        dst._pad = 0
+    end
+
+    function sort_cmap_entries(arr: *sfnt.CmapEntry, tmp: *sfnt.CmapEntry, n: u64)
+        if n <= 1 then
+            return
+        end
+        local src: *sfnt.CmapEntry = arr
+        local dst: *sfnt.CmapEntry = tmp
+        local width: u64 = 1
+        while width < n do
+            local i: u64 = 0
+            while i < n do
+                local mid: u64 = i + width
+                if mid > n then mid = n end
+                local right_end: u64 = i + width + width
+                if right_end > n then right_end = n end
+
+                local l: u64 = i
+                local r: u64 = mid
+                local k: u64 = i
+                while l < mid and r < right_end do
+                    if src[l].codepoint <= src[r].codepoint then
+                        copy_cmap_entry(&dst[k], &src[l])
+                        l += 1
+                    else
+                        copy_cmap_entry(&dst[k], &src[r])
+                        r += 1
+                    end
+                    k += 1
+                end
+                while l < mid do
+                    copy_cmap_entry(&dst[k], &src[l])
+                    l += 1
+                    k += 1
+                end
+                while r < right_end do
+                    copy_cmap_entry(&dst[k], &src[r])
+                    r += 1
+                    k += 1
+                end
+                i = right_end
+            end
+            local swap: *sfnt.CmapEntry = src
+            src = dst
+            dst = swap
+            width = width << 1
+        end
+        if src ~= arr then
+            copy_bytes(arr as *u8, src as *const u8, n * (sizeof(sfnt.CmapEntry) as u64))
+        end
+    end
+
+    function kern_pair_key(p: *const fmt.KernPair): u32
+        return ((p.left_gid as u32) << 16) | (p.right_gid as u32)
+    end
+
+    function copy_kern_pair(dst: *fmt.KernPair, src: *const fmt.KernPair)
+        dst.left_gid = src.left_gid
+        dst.right_gid = src.right_gid
+        dst.delta = src.delta
+        dst.reserved = 0
+    end
+
+    // Stable merge sort on KernPair by (left_gid << 16) | right_gid
+    function sort_kern_pairs_stable(arr: *fmt.KernPair, tmp: *fmt.KernPair, n: u64)
+        if n <= 1 then
+            return
+        end
+        local src: *fmt.KernPair = arr
+        local dst: *fmt.KernPair = tmp
+        local width: u64 = 1
+        while width < n do
+            local i: u64 = 0
+            while i < n do
+                local mid: u64 = i + width
+                if mid > n then mid = n end
+                local right_end: u64 = i + width + width
+                if right_end > n then right_end = n end
+
+                local l: u64 = i
+                local r: u64 = mid
+                local k: u64 = i
+                while l < mid and r < right_end do
+                    if kern_pair_key(&src[l]) <= kern_pair_key(&src[r]) then
+                        copy_kern_pair(&dst[k], &src[l])
+                        l += 1
+                    else
+                        copy_kern_pair(&dst[k], &src[r])
+                        r += 1
+                    end
+                    k += 1
+                end
+                while l < mid do
+                    copy_kern_pair(&dst[k], &src[l])
+                    l += 1
+                    k += 1
+                end
+                while r < right_end do
+                    copy_kern_pair(&dst[k], &src[r])
+                    r += 1
+                    k += 1
+                end
+                i = right_end
+            end
+            local swap: *fmt.KernPair = src
+            src = dst
+            dst = swap
+            width = width << 1
+        end
+        if src ~= arr then
+            copy_bytes(arr as *u8, src as *const u8, n * (sizeof(fmt.KernPair) as u64))
+        end
+    end
+
+    // ========================================================================
+    // Typographic Analysis (Interior Horizontal Stems & Blue Overshoot)
+    // ========================================================================
+
+    function abs_i32(v: i32): i32
+        if v < 0 then
+            return -v
+        end
+        return v
+    end
+
+    // Detect primary interior horizontal stem (yb, yt), matching mkfonts.py scaled by upem.
+    // Returns (hstem0, hstem1); both HSTEM_UNUSED (-32768) if none found.
+    function detect_primary_hstem(
+        points: *const fmt.OutlinePoint,
+        contour_lens: *const u16,
+        contour_count: u32,
+        cap_height: i16,
+        upem: u16
+    ): (i16, i16)
+        local top_edges: [32]EdgeRun
+        local bot_edges: [32]EdgeRun
+        local n_top: u32 = 0
+        local n_bot: u32 = 0
+
+        // Scale thresholds relative to 2048 upem
+        local u: i32 = upem as i32
+        local min_len: i32 = (60 * u) >> 11
+        local min_w: i32 = (40 * u) >> 11
+        local max_w: i32 = (170 * u) >> 11
+        local base_margin: i32 = (30 * u) >> 11
+        local cap_margin: i32 = (35 * u) >> 11
+        if min_len < 12 then min_len = 12 end
+        if min_w < 8 then min_w = 8 end
+
+        local pt_base: u32 = 0
+        local c: u32 = 0
+        while c < contour_count do
+            local clen: u32 = contour_lens[c as u64] as u32
+            local i: u32 = 0
+            while i < clen do
+                local next_i: u32 = i + 1
+                if next_i == clen then
+                    next_i = 0
+                end
+                local p0: *const fmt.OutlinePoint = &points[(pt_base + i) as u64]
+                local p1: *const fmt.OutlinePoint = &points[(pt_base + next_i) as u64]
+                if p0.on_curve == 1 and p1.on_curve == 1 then
+                    local dy: i32 = abs_i32((p1.y as i32) - (p0.y as i32))
+                    local dx: i32 = (p1.x as i32) - (p0.x as i32)
+                    if dy <= 2 and abs_i32(dx) >= min_len then
+                        local y_avg: i32 = ((p0.y as i32) + (p1.y as i32)) >> 1
+                        if dx > 0 then
+                            if n_top < 32 then
+                                top_edges[n_top as u64].y = y_avg
+                                top_edges[n_top as u64].len = dx
+                                n_top += 1
+                            end
+                        else
+                            if n_bot < 32 then
+                                bot_edges[n_bot as u64].y = y_avg
+                                bot_edges[n_bot as u64].len = -dx
+                                n_bot += 1
+                            end
+                        end
+                    end
+                end
+                i += 1
+            end
+            pt_base += clen
+            c += 1
+        end
+
+        local best_score: i32 = 0
+        local best_yb: i16 = fmt.HSTEM_UNUSED
+        local best_yt: i16 = fmt.HSTEM_UNUSED
+        local cap_lim: i32 = (cap_height as i32) - cap_margin
+
+        local ti: u32 = 0
+        while ti < n_top do
+            local yt: i32 = top_edges[ti as u64].y
+            local lt: i32 = top_edges[ti as u64].len
+            local bi: u32 = 0
+            while bi < n_bot do
+                local yb: i32 = bot_edges[bi as u64].y
+                local lb: i32 = bot_edges[bi as u64].len
+                local w: i32 = yt - yb
+                if w >= min_w and w <= max_w and yb > base_margin and yt < cap_lim then
+                    local sc: i32 = lt
+                    if lb < sc then sc = lb end
+                    if sc > best_score then
+                        best_score = sc
+                        best_yb = yb as i16
+                        best_yt = yt as i16
+                    end
+                end
+                bi += 1
+            end
+            ti += 1
+        end
+
+        return best_yb, best_yt
+    end
+
+    // ========================================================================
+    // Unified Outline Dispatcher (TrueType glyf OR OpenType CFF)
+    // ========================================================================
+
+    function extract_any_outline(
+        sf: *const sfnt.SfntFont,
+        cf: *const cff.CffFont,
+        orig_gid: u32,
+        work: *OutlineWork,
+        out_counts: *u32
+    ): u64
+        if sf.is_cff ~= 0 then
+            return cff.extract_glyph_outline(cf, orig_gid, &work.points[0], &work.contour_lens[0], out_counts)
+        end
+        return sfnt.extract_glyf_outline(sf, orig_gid, &work.points[0], &work.contour_lens[0], out_counts)
+    end
+
+    // ========================================================================
+    // Kerning Class-Matrix Compression (O(P log P), Exact Row/Col Deduplication)
+    // ========================================================================
+
+    function hash_kern_slice(pairs: *const fmt.KernPair, start: u32, len: u32): u64
+        local h: u64 = 14695981039346656037
+        local i: u32 = 0
+        while i < len do
+            local p: *const fmt.KernPair = &pairs[(start + i) as u64]
+            local v: u64 = ((p.right_gid as u64) << 16) | ((p.delta as u16) as u64)
+            h = (h ^ v) * 1099511628211
+            i += 1
+        end
+        return h
+    end
+
+    function equal_kern_slices(pairs: *const fmt.KernPair, s1: u32, s2: u32, len: u32): bool
+        local i: u32 = 0
+        while i < len do
+            local a: *const fmt.KernPair = &pairs[(s1 + i) as u64]
+            local b: *const fmt.KernPair = &pairs[(s2 + i) as u64]
+            if a.right_gid ~= b.right_gid or a.delta ~= b.delta then
+                return false
+            end
+            i += 1
+        end
+        return true
+    end
+
+    // Compress unique sorted pairs[0..pair_count) into class_left, class_right, matrix.
+    // Uses rep_buf / tmp_buf for right-class grouping (capacity rep_cap).
+    // Returns (nL, nR) on success; returns (0, 0) if > 255 classes or rep_cap insufficient.
+    function build_kern_class_matrix(
+        kw: *KernClassWork,
+        glyph_count: u32,
+        pairs: *const fmt.KernPair,
+        pair_count: u64,
+        rep_buf: *fmt.KernPair,
+        tmp_buf: *fmt.KernPair
+    ): (u32, u32)
+        // Step 1: Index left rows (pairs is sorted by left_gid, right_gid)
+        local g: u32 = 0
+        while g < glyph_count do
+            kw.class_left[g as u64] = 0
+            kw.class_right[g as u64] = 0
+            kw.row_start[g as u64] = 0
+            kw.row_len[g as u64] = 0
+            g += 1
+        end
+
+        local pi: u64 = 0
+        while pi < pair_count do
+            local lg: u32 = pairs[pi].left_gid as u32
+            local start_idx: u64 = pi
+            while pi < pair_count and (pairs[pi].left_gid as u32) == lg do
+                pi += 1
+            end
+            kw.row_start[lg as u64] = start_idx as u32
+            kw.row_len[lg as u64] = (pi - start_idx) as u32
+        end
+
+        // Step 2: Assign unique left classes (0 = empty, 1..nL-1)
+        local n_left: u32 = 1
+        g = 0
+        while g < glyph_count do
+            local rlen: u32 = kw.row_len[g as u64]
+            if rlen > 0 then
+                local rstart: u32 = kw.row_start[g as u64]
+                local h: u64 = hash_kern_slice(pairs, rstart, rlen)
+                local found_c: u32 = 0
+                local c: u32 = 1
+                while c < n_left do
+                    if kw.left_hash[c as u64] == h then
+                        local rep_g: u32 = kw.left_rep[c as u64]
+                        if kw.row_len[rep_g as u64] == rlen
+                            and equal_kern_slices(pairs, rstart, kw.row_start[rep_g as u64], rlen) then
+                            found_c = c
+                            break
+                        end
+                    end
+                    c += 1
+                end
+                if found_c ~= 0 then
+                    kw.class_left[g as u64] = found_c as u8
+                else
+                    if n_left >= fmt.MAX_KERN_CLASSES then
+                        return 0, 0
+                    end
+                    kw.left_rep[n_left as u64] = g
+                    kw.left_hash[n_left as u64] = h
+                    kw.class_left[g as u64] = n_left as u8
+                    n_left += 1
+                end
+            end
+            g += 1
+        end
+
+        // Step 3: Collect transposed representative pairs (left_gid := orig_right_gid, right_gid := c1)
+        local rep_cap: u64 = (((tmp_buf as usize) - (rep_buf as usize)) as u64) >> 3
+        local rep_count: u64 = 0
+        local c1: u32 = 1
+        while c1 < n_left do
+            local rep_g: u32 = kw.left_rep[c1 as u64]
+            local rstart: u32 = kw.row_start[rep_g as u64]
+            local rlen: u32 = kw.row_len[rep_g as u64]
+            local k: u32 = 0
+            while k < rlen do
+                if rep_count >= rep_cap then
+                    return 0, 0
+                end
+                local src_p: *const fmt.KernPair = &pairs[(rstart + k) as u64]
+                rep_buf[rep_count].left_gid = src_p.right_gid
+                rep_buf[rep_count].right_gid = c1 as u16
+                rep_buf[rep_count].delta = src_p.delta
+                rep_buf[rep_count].reserved = 0
+                rep_count += 1
+                k += 1
+            end
+            c1 += 1
+        end
+
+        sort_kern_pairs_stable(rep_buf, tmp_buf, rep_count)
+
+        // Reuse row_start/row_len for right columns!
+        g = 0
+        while g < glyph_count do
+            kw.row_start[g as u64] = 0
+            kw.row_len[g as u64] = 0
+            g += 1
+        end
+        pi = 0
+        while pi < rep_count do
+            local rg: u32 = rep_buf[pi].left_gid as u32
+            local start_idx: u64 = pi
+            while pi < rep_count and (rep_buf[pi].left_gid as u32) == rg do
+                pi += 1
+            end
+            kw.row_start[rg as u64] = start_idx as u32
+            kw.row_len[rg as u64] = (pi - start_idx) as u32
+        end
+
+        // Step 4: Assign unique right classes (0 = empty, 1..nR-1)
+        local n_right: u32 = 1
+        g = 0
+        while g < glyph_count do
+            local clen: u32 = kw.row_len[g as u64]
+            if clen > 0 then
+                local cstart: u32 = kw.row_start[g as u64]
+                local h: u64 = hash_kern_slice(rep_buf, cstart, clen)
+                local found_c: u32 = 0
+                local c: u32 = 1
+                while c < n_right do
+                    if kw.right_hash[c as u64] == h then
+                        local rep_g: u32 = kw.right_rep[c as u64]
+                        if kw.row_len[rep_g as u64] == clen
+                            and equal_kern_slices(rep_buf, cstart, kw.row_start[rep_g as u64], clen) then
+                            found_c = c
+                            break
+                        end
+                    end
+                    c += 1
+                end
+                if found_c ~= 0 then
+                    kw.class_right[g as u64] = found_c as u8
+                else
+                    if n_right >= fmt.MAX_KERN_CLASSES then
+                        return 0, 0
+                    end
+                    kw.right_rep[n_right as u64] = g
+                    kw.right_hash[n_right as u64] = h
+                    kw.class_right[g as u64] = n_right as u8
+                    n_right += 1
+                end
+            end
+            g += 1
+        end
+
+        // Step 5: Populate dense i16 matrix[n_left * n_right]
+        local mat_cells: u64 = (n_left as u64) * (n_right as u64)
+        local mi: u64 = 0
+        while mi < mat_cells do
+            kw.matrix[mi] = 0
+            mi += 1
+        end
+        pi = 0
+        while pi < rep_count do
+            local rg: u32 = rep_buf[pi].left_gid as u32
+            local lc: u64 = rep_buf[pi].right_gid as u64
+            local rc: u64 = kw.class_right[rg as u64] as u64
+            kw.matrix[lc * (n_right as u64) + rc] = rep_buf[pi].delta
+            pi += 1
+        end
+
+        return n_left, n_right
+    end
+
+    // ========================================================================
+    // Main Single-Font Converter: TTF / OTF CFF / WOFF1 -> GFNT v2
+    // ========================================================================
+
+    export function convert_font(params: *ConvertParams): u64
+        if params == nil or params.src == nil or params.dst == nil or params.scratch == nil then
+            return fmt.ERR_INVALID_ARG
+        end
+        params.out_bytes = 0
+        if params.src_len < 12 or params.dst_cap < 512 or params.scratch_cap < 262144 then
+            return fmt.ERR_INVALID_ARG
+        end
+
+        local arena: ScratchArena
+        arena.base = params.scratch
+        arena.cur = 0
+        arena.cap = params.scratch_cap
+
+        // 1. Detect WOFF1 and unpack into scratch if present
+        local sfnt_ptr: *const u8 = params.src
+        local sfnt_len: u64 = params.src_len
+        local magic_be: u32 = sfnt.read_u32_be(params.src, 0)
+        if magic_be == sfnt.WOFF1_MAGIC then
+            if params.src_len < 44 then
+                return fmt.ERR_BAD_WOFF
+            end
+            local total_sfnt: u64 = sfnt.read_u32_be(params.src, 16) as u64
+            if total_sfnt == 0 or total_sfnt > fmt.MAX_TOTAL_BYTES then
+                return fmt.ERR_BAD_WOFF
+            end
+            local def_scr, ok_d = arena_alloc(&arena, 8192)
+            if not ok_d then return fmt.ERR_SCRATCH_TOO_SMALL end
+            local sfnt_cap: u64 = fmt.align_up_4(total_sfnt) + 4096
+            local sfnt_buf, ok_s = arena_alloc(&arena, sfnt_cap)
+            if not ok_s then return fmt.ERR_SCRATCH_TOO_SMALL end
+            local unpacked_len, ust = sfnt.unpack_woff1(params.src, params.src_len, sfnt_buf, sfnt_cap, def_scr)
+            if ust ~= fmt.OK then
+                return ust
+            end
+            sfnt_ptr = sfnt_buf as *const u8
+            sfnt_len = unpacked_len
+        end
+
+        // 2. Parse SFNT tables & optional CFF
+        local sf_raw, ok_sf = arena_alloc(&arena, sizeof(sfnt.SfntFont) as u64)
+        if not ok_sf then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local sf: *sfnt.SfntFont = sf_raw as *sfnt.SfntFont
+
+        local st: u64 = sfnt.parse_sfnt_font(sfnt_ptr, sfnt_len, sf)
+        if st ~= fmt.OK then
+            return st
+        end
+
+        local cf_raw, ok_cf = arena_alloc(&arena, sizeof(cff.CffFont) as u64)
+        if not ok_cf then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local cf: *cff.CffFont = cf_raw as *cff.CffFont
+        zero_bytes(cf_raw, sizeof(cff.CffFont) as u64)
+        if sf.is_cff ~= 0 then
+            local cff_ptr: *const u8 = ((sfnt_ptr as usize) + (sf.tbl_cff.off as usize)) as *const u8
+            st = cff.parse_cff_font(cff_ptr, sf.tbl_cff.len as u64, cf)
+            if st ~= fmt.OK then
+                return st
+            end
+        end
+
+        // 3. Parse, sort, deduplicate, and filter cmap
+        local cmap_cap: u64 = 65536
+        local cmap_raw, ok_cm = arena_alloc(&arena, cmap_cap * (sizeof(sfnt.CmapEntry) as u64))
+        if not ok_cm then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local cmap_tmp_raw, ok_cmt = arena_alloc(&arena, cmap_cap * (sizeof(sfnt.CmapEntry) as u64))
+        if not ok_cmt then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local cmap_arr: *sfnt.CmapEntry = cmap_raw as *sfnt.CmapEntry
+        local cmap_tmp: *sfnt.CmapEntry = cmap_tmp_raw as *sfnt.CmapEntry
+
+        local raw_cm_cnt, cm_st = sfnt.parse_sfnt_cmap(sf, cmap_arr, cmap_cap)
+        if cm_st ~= fmt.OK then
+            return cm_st
+        end
+        sort_cmap_entries(cmap_arr, cmap_tmp, raw_cm_cnt)
+
+        // Dedup & apply repertoire filter in-place
+        local kept_cnt: u64 = 0
+        local ci: u64 = 0
+        while ci < raw_cm_cnt do
+            local cp: u32 = cmap_arr[ci].codepoint
+            local og: u16 = cmap_arr[ci].orig_gid
+            local is_dup: bool = (kept_cnt > 0 and cmap_arr[kept_cnt - 1].codepoint == cp)
+            if not is_dup and cp > 0 and cp <= fmt.MAX_UNICODE_CP then
+                local keep: bool = true
+                if params.options.repertoire == REP_SYSTEM_UI then
+                    keep = is_system_ui_codepoint(cp)
+                end
+                if keep and kept_cnt < (fmt.MAX_GLYPHS as u64 - 1) then
+                    cmap_arr[kept_cnt].codepoint = cp
+                    cmap_arr[kept_cnt].orig_gid = og
+                    cmap_arr[kept_cnt]._pad = 0
+                    kept_cnt += 1
+                end
+            end
+            ci += 1
+        end
+
+        local glyph_count: u32 = (kept_cnt as u32) + 1 // gid 0 = .notdef
+
+        // Build packed <-> original glyph mappings in scratch
+        local ng_orig: u64 = sf.num_glyphs as u64
+        local ofp_raw, ok_ofp = arena_alloc(&arena, ng_orig * 2)
+        if not ok_ofp then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local pns_raw, ok_pns = arena_alloc(&arena, (glyph_count as u64) * 2)
+        if not ok_pns then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local act_raw, ok_act = arena_alloc(&arena, ng_orig * 2)
+        if not ok_act then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local ooff_raw, ok_oo = arena_alloc(&arena, ng_orig * 4)
+        if not ok_oo then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local olen_raw, ok_ol = arena_alloc(&arena, ng_orig * 4)
+        if not ok_ol then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local obbox_raw, ok_ob = arena_alloc(&arena, ng_orig * 12) // x0,y0,x1,y1,hstem0,hstem1 (6*i16)
+        if not ok_ob then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local odone_raw, ok_od = arena_alloc(&arena, ng_orig)
+        if not ok_od then return fmt.ERR_SCRATCH_TOO_SMALL end
+
+        local orig_first_pgid: *u16 = ofp_raw as *u16
+        local pgid_next_same: *u16 = pns_raw as *u16
+        local active_orig: *u16 = act_raw as *u16
+        local orig_out_off: *u32 = ooff_raw as *u32
+        local orig_out_len: *u32 = olen_raw as *u32
+        local orig_meta: *i16 = obbox_raw as *i16
+        local orig_done: *u8 = odone_raw
+
+        local gi: u64 = 0
+        while gi < ng_orig do
+            orig_first_pgid[gi] = 0xFFFF
+            orig_out_off[gi] = 0
+            orig_out_len[gi] = 0
+            orig_done[gi] = 0
+            gi += 1
+        end
+        gi = 0
+        while gi < (glyph_count as u64) do
+            pgid_next_same[gi] = 0xFFFF
+            gi += 1
+        end
+
+        // Register gid 0 (.notdef) -> orig_gid 0
+        local active_count: u32 = 0
+        orig_first_pgid[0] = 0
+        active_orig[0] = 0
+        active_count = 1
+
+        // Register mapped glyphs 1..kept_cnt
+        local mi: u64 = 0
+        while mi < kept_cnt do
+            local pg: u16 = (mi + 1) as u16
+            local og: u32 = cmap_arr[mi].orig_gid as u32
+            if og < (sf.num_glyphs as u32) then
+                if orig_first_pgid[og as u64] == 0xFFFF then
+                    active_orig[active_count as u64] = og as u16
+                    active_count += 1
+                end
+                pgid_next_same[pg as u64] = orig_first_pgid[og as u64]
+                orig_first_pgid[og as u64] = pg
+            end
+            mi += 1
+        end
+
+        // 4. Resolve role, slant, weight, family & style strings
+        local role: u8 = params.options.role
+        if role == ROLE_AUTO then
+            if sf.is_monospace ~= 0 then
+                role = fmt.ROLE_MONO
+            else
+                role = fmt.ROLE_SANS
+            end
+        end
+        if role > fmt.ROLE_MAX then
+            return fmt.ERR_INVALID_ARG
+        end
+
+        local slant: u8 = params.options.slant
+        if slant == SLANT_AUTO then
+            slant = sf.slant
+        end
+        if slant > fmt.SLANT_MAX then
+            return fmt.ERR_INVALID_ARG
+        end
+
+        local weight: u16 = params.options.weight
+        if weight == WEIGHT_AUTO then
+            weight = sf.weight
+        end
+        if weight < fmt.MIN_WEIGHT or weight > fmt.MAX_WEIGHT then
+            return fmt.ERR_INVALID_ARG
+        end
+
+        local is_mono: bool = (sf.is_monospace ~= 0) or (role == fmt.ROLE_MONO)
+
+        local fam_ptr: *const u8 = &sf.family[0]
+        local fam_len: u64 = sf.family_len as u64
+        if params.options.family_ptr ~= nil and params.options.family_len > 0 then
+            fam_ptr = params.options.family_ptr
+            fam_len = params.options.family_len
+        end
+        if fam_len == 0 then
+            fam_ptr = "Unknown"
+            fam_len = 7
+        end
+        if fam_len > 128 then fam_len = 128 end
+
+        local sty_ptr: *const u8 = &sf.style[0]
+        local sty_len: u64 = sf.style_len as u64
+        if params.options.style_ptr ~= nil and params.options.style_len > 0 then
+            sty_ptr = params.options.style_ptr
+            sty_len = params.options.style_len
+        end
+        if sty_len == 0 then
+            sty_ptr = "Regular"
+            sty_len = 7
+        end
+        if sty_len > 128 then sty_len = 128 end
+
+        // 5. Compute blue_overshoot from 'o' (or 'O')
+        local ow_raw, ok_ow = arena_alloc(&arena, sizeof(OutlineWork) as u64)
+        if not ok_ow then return fmt.ERR_SCRATCH_TOO_SMALL end
+        local ow: *OutlineWork = ow_raw as *OutlineWork
+
+        local blue_overshoot: i16 = 14
+        local o_orig: u32 = 0
+        local use_cap: bool = false
+        mi = 0
+        while mi < kept_cnt do
+            if cmap_arr[mi].codepoint == 0x6F then // 'o'
+                o_orig = cmap_arr[mi].orig_gid as u32
+                break
+            end
+            mi += 1
+        end
+        if o_orig == 0 then
+            mi = 0
+            while mi < kept_cnt do
+                if cmap_arr[mi].codepoint == 0x4F then // 'O'
+                    o_orig = cmap_arr[mi].orig_gid as u32
+                    use_cap = true
+                    break
+                end
+                mi += 1
+            end
+        end
+        if o_orig > 0 then
+            local o_cnts: [2]u32
+            local ost: u64 = extract_any_outline(sf, cf, o_orig, ow, &o_cnts[0])
+            if ost == fmt.OK and o_cnts[1] > 0 then
+                local ymax: i16 = ow.points[0].y
+                local pi: u32 = 1
+                while pi < o_cnts[1] do
+                    if ow.points[pi as u64].y > ymax then
+                        ymax = ow.points[pi as u64].y
+                    end
+                    pi += 1
+                end
+                local ref_h: i32 = sf.x_height as i32
+                if use_cap then ref_h = sf.cap_height as i32 end
+                local ov: i32 = (ymax as i32) - ref_h
+                if ov >= 4 and ov <= 48 then
+                    blue_overshoot = ov as i16
+                end
+            end
+        end
+
+        // 6. Begin writing GFNT v2 container into params.dst
+        local dst: *u8 = params.dst
+        local dcap: u64 = params.dst_cap
+
+        local strings_off: u64 = fmt.FILE_HEADER_SIZE + fmt.FACE_DIR_SIZE // 48 + 16 = 64
+        local strings_len: u64 = fam_len + sty_len
+        local face_off: u64 = fmt.align_up_4(strings_off + strings_len)
+        if (face_off + fmt.FACE_HEADER_SIZE) > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+
+        // Zero FileHeader + FaceDirEntry + string pad
+        zero_bytes(dst, face_off + fmt.FACE_HEADER_SIZE)
+        copy_bytes(((dst as usize) + (strings_off as usize)) as *u8, fam_ptr, fam_len)
+        copy_bytes(((dst as usize) + ((strings_off + fam_len) as usize)) as *u8, sty_ptr, sty_len)
+
+        local face_ptr: *u8 = ((dst as usize) + (face_off as usize)) as *u8
+        local fcur: u64 = fmt.FACE_HEADER_SIZE
+
+        // 7. Write `cmap` section
+        local cmap_off: u64 = fcur
+        if (face_off + cmap_off + fmt.CMAP_HEADER_SIZE) > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+        zero_bytes(((face_ptr as usize) + (cmap_off as usize)) as *u8, fmt.CMAP_HEADER_SIZE)
+
+        // Populate ASCII[128] and count/emit non-ASCII CodepointRuns
+        local run_count: u32 = 0
+        local run_pos: u64 = cmap_off + fmt.CMAP_HEADER_SIZE
+        local in_run: bool = false
+        local r_cp_start: u32 = 0
+        local r_count: u32 = 0
+        local r_gid_start: u32 = 0
+
+        mi = 0
+        while mi < kept_cnt do
+            local cp: u32 = cmap_arr[mi].codepoint
+            local pg: u32 = (mi + 1) as u32
+            if cp < 128 then
+                write_u16_le(face_ptr, cmap_off + (cp as u64) * 2, pg as u16)
+            else
+                if in_run and cp == (r_cp_start + r_count) and pg == (r_gid_start + r_count) then
+                    r_count += 1
+                else
+                    if in_run then
+                        if (face_off + run_pos + fmt.CODEPOINT_RUN_SIZE) > dcap then
+                            return fmt.ERR_BUFFER_TOO_SMALL
+                        end
+                        write_u32_le(face_ptr, run_pos, r_cp_start)
+                        write_u32_le(face_ptr, run_pos + 4, r_count)
+                        write_u32_le(face_ptr, run_pos + 8, r_gid_start)
+                        run_pos += fmt.CODEPOINT_RUN_SIZE
+                        run_count += 1
+                    end
+                    in_run = true
+                    r_cp_start = cp
+                    r_count = 1
+                    r_gid_start = pg
+                end
+            end
+            mi += 1
+        end
+        if in_run then
+            if (face_off + run_pos + fmt.CODEPOINT_RUN_SIZE) > dcap then
+                return fmt.ERR_BUFFER_TOO_SMALL
+            end
+            write_u32_le(face_ptr, run_pos, r_cp_start)
+            write_u32_le(face_ptr, run_pos + 4, r_count)
+            write_u32_le(face_ptr, run_pos + 8, r_gid_start)
+            run_pos += fmt.CODEPOINT_RUN_SIZE
+            run_count += 1
+        end
+        write_u32_le(face_ptr, cmap_off + 256, run_count)
+        local cmap_len: u64 = run_pos - cmap_off
+        fcur = fmt.align_up_4(run_pos)
+
+        // 8. Reserve `glyphs` section and stream `outlines` section right after
+        local glyphs_off: u64 = fcur
+        local glyphs_len: u64 = (glyph_count as u64) * fmt.GLYPH_ENTRY_SIZE
+        if (face_off + glyphs_off + glyphs_len) > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+        zero_bytes(((face_ptr as usize) + (glyphs_off as usize)) as *u8, glyphs_len)
+
+        local outlines_off: u64 = fmt.align_up_4(glyphs_off + glyphs_len)
+        local out_cur: u64 = 0 // offset relative to outlines_off
+
+        local pgid: u32 = 0
+        while pgid < glyph_count do
+            local og: u32 = 0
+            if pgid > 0 then
+                og = cmap_arr[(pgid - 1) as u64].orig_gid as u32
+            end
+
+            local adv_w, lsb = sfnt.read_hmtx(sf, og)
+            local x0: i16 = 0
+            local y0: i16 = 0
+            local x1: i16 = 0
+            local y1: i16 = 0
+            local h0: i16 = fmt.HSTEM_UNUSED
+            local h1: i16 = fmt.HSTEM_UNUSED
+            local o_off_g: u32 = 0
+            local o_len_g: u32 = 0
+
+            if orig_done[og as u64] ~= 0 then
+                // Reuse already-extracted outline & bbox/stems for aliased orig_gid
+                o_off_g = orig_out_off[og as u64]
+                o_len_g = orig_out_len[og as u64]
+                local mbase: u64 = (og as u64) * 6
+                x0 = orig_meta[mbase]
+                y0 = orig_meta[mbase + 1]
+                x1 = orig_meta[mbase + 2]
+                y1 = orig_meta[mbase + 3]
+                h0 = orig_meta[mbase + 4]
+                h1 = orig_meta[mbase + 5]
+            else
+                local cnts: [2]u32
+                local ost: u64 = extract_any_outline(sf, cf, og, ow, &cnts[0])
+                if ost ~= fmt.OK and ost ~= sfnt.ERR_GLYPH_LIMIT then
+                    return ost
+                end
+                if ost == fmt.OK and cnts[0] > 0 and cnts[1] >= 3 then
+                    local ncont: u32 = cnts[0]
+                    local npts: u32 = cnts[1]
+
+                    // Compute exact bounding box from unpacked points
+                    x0 = ow.points[0].x
+                    x1 = x0
+                    y0 = ow.points[0].y
+                    y1 = y0
+                    local pi: u32 = 1
+                    while pi < npts do
+                        local px: i16 = ow.points[pi as u64].x
+                        local py: i16 = ow.points[pi as u64].y
+                        if px < x0 then x0 = px end
+                        if px > x1 then x1 = px end
+                        if py < y0 then y0 = py end
+                        if py > y1 then y1 = py end
+                        pi += 1
+                    end
+
+                    local dh0, dh1 = detect_primary_hstem(&ow.points[0], &ow.contour_lens[0], ncont, sf.cap_height, sf.upem)
+                    h0 = dh0
+                    h1 = dh1
+
+                    // Write outline blob (4-byte aligned start)
+                    out_cur = fmt.align_up_4(out_cur)
+                    local hdr_bytes: u64 = 4 + (ncont as u64) * 2
+                    local need_pad: bool = ((ncont & 1) ~= 0)
+                    if need_pad then hdr_bytes += 2 end
+                    local pts_bytes: u64 = (npts as u64) * fmt.OUTLINE_POINT_SIZE
+                    local rec_bytes: u64 = hdr_bytes + pts_bytes
+
+                    if (face_off + outlines_off + out_cur + fmt.align_up_4(rec_bytes)) > dcap then
+                        return fmt.ERR_BUFFER_TOO_SMALL
+                    end
+
+                    local base_abs: u64 = outlines_off + out_cur
+                    write_u16_le(face_ptr, base_abs, ncont as u16)
+                    write_u16_le(face_ptr, base_abs + 2, npts as u16)
+                    local c: u32 = 0
+                    while c < ncont do
+                        write_u16_le(face_ptr, base_abs + 4 + (c as u64) * 2, ow.contour_lens[c as u64])
+                        c += 1
+                    end
+                    if need_pad then
+                        write_u16_le(face_ptr, base_abs + 4 + (ncont as u64) * 2, 0)
+                    end
+
+                    local p_abs: u64 = base_abs + hdr_bytes
+                    pi = 0
+                    while pi < npts do
+                        local pt: *const fmt.OutlinePoint = &ow.points[pi as u64]
+                        local po: u64 = p_abs + (pi as u64) * fmt.OUTLINE_POINT_SIZE
+                        write_i16_le(face_ptr, po, pt.x)
+                        write_i16_le(face_ptr, po + 2, pt.y)
+                        face_ptr[po + 4] = pt.on_curve
+                        face_ptr[po + 5] = 0
+                        pi += 1
+                    end
+
+                    o_off_g = out_cur as u32
+                    o_len_g = rec_bytes as u32
+                    out_cur += rec_bytes
+                    local next_aligned: u64 = fmt.align_up_4(out_cur)
+                    while out_cur < next_aligned do
+                        face_ptr[outlines_off + out_cur] = 0
+                        out_cur += 1
+                    end
+                end
+
+                orig_done[og as u64] = 1
+                orig_out_off[og as u64] = o_off_g
+                orig_out_len[og as u64] = o_len_g
+                local mbase: u64 = (og as u64) * 6
+                orig_meta[mbase] = x0
+                orig_meta[mbase + 1] = y0
+                orig_meta[mbase + 2] = x1
+                orig_meta[mbase + 3] = y1
+                orig_meta[mbase + 4] = h0
+                orig_meta[mbase + 5] = h1
+            end
+
+            // Populate 24-byte GlyphEntry
+            local ge_off: u64 = glyphs_off + (pgid as u64) * fmt.GLYPH_ENTRY_SIZE
+            write_u16_le(face_ptr, ge_off, adv_w)
+            write_i16_le(face_ptr, ge_off + 2, lsb)
+            write_i16_le(face_ptr, ge_off + 4, x0)
+            write_i16_le(face_ptr, ge_off + 6, y0)
+            write_i16_le(face_ptr, ge_off + 8, x1)
+            write_i16_le(face_ptr, ge_off + 10, y1)
+            write_i16_le(face_ptr, ge_off + 12, h0)
+            write_i16_le(face_ptr, ge_off + 14, h1)
+            write_u32_le(face_ptr, ge_off + 16, o_off_g)
+            write_u32_le(face_ptr, ge_off + 20, o_len_g)
+
+            pgid += 1
+        end
+
+        local outlines_len: u64 = out_cur
+        if outlines_len == 0 then
+            outlines_off = 0
+            fcur = fmt.align_up_4(glyphs_off + glyphs_len)
+        else
+            fcur = fmt.align_up_4(outlines_off + outlines_len)
+        end
+
+        // 9. Extract, deduplicate & emit `kern` section (skipped for monospace)
+        local kern_format: u8 = fmt.KERN_NONE
+        local kern_off: u64 = 0
+        local kern_len: u64 = 0
+
+        if not is_mono and (sf.tbl_gpos.len > 0 or sf.tbl_kern.len > 0) then
+            // Carve KernClassWork + dynamic GPOS Format 2 right-class scratch, then split remaining arena 50/50
+            local gscr_bytes: u64 = ((active_count as u64) + 65536) * 4
+            local kw_raw, ok_kw = arena_alloc(&arena, sizeof(KernClassWork) as u64)
+            local gscr_raw, ok_gs = arena_alloc(&arena, gscr_bytes)
+            if not ok_kw or not ok_gs then
+                return fmt.ERR_SCRATCH_TOO_SMALL
+            end
+            local kw: *KernClassWork = kw_raw as *KernClassWork
+            local rem_bytes: u64 = 0
+            local aligned_cur: u64 = arena_align8(arena.cur)
+            if aligned_cur < arena.cap then
+                rem_bytes = arena.cap - aligned_cur
+            end
+            local half_bytes: u64 = (rem_bytes >> 1) & 0xFFFF_FFFF_FFFF_FFF8
+            local max_pairs: u64 = half_bytes >> 3 // / sizeof(KernPair) == 8
+
+            if max_pairs < 64 then
+                return fmt.ERR_SCRATCH_TOO_SMALL
+            end
+            local p_a_raw, ok_pa = arena_alloc(&arena, max_pairs * 8)
+            local p_b_raw, ok_pb = arena_alloc(&arena, max_pairs * 8)
+            if not ok_pa or not ok_pb then
+                return fmt.ERR_SCRATCH_TOO_SMALL
+            end
+            local pairs_a: *fmt.KernPair = p_a_raw as *fmt.KernPair
+            local pairs_b: *fmt.KernPair = p_b_raw as *fmt.KernPair
+
+            local kctx: sfnt.KernExtractCtx
+            kctx.orig_first_pgid = orig_first_pgid as *const u16
+            kctx.pgid_next_same = pgid_next_same as *const u16
+            kctx.active_orig = active_orig as *const u16
+            kctx.active_count = active_count
+            kctx.out_pairs = pairs_a
+            kctx.pair_cap = max_pairs
+            kctx.pair_count = 0
+            kctx.scratch = gscr_raw
+            kctx.scratch_cap = gscr_bytes
+
+            sfnt.extract_sfnt_kern(sf, &kctx)
+
+            if kctx.pair_count > 0 then
+                sort_kern_pairs_stable(pairs_a, pairs_b, kctx.pair_count)
+
+                // Deduplicate keeping first occurrence per (left_gid, right_gid), then drop delta == 0
+                local uniq_cnt: u64 = 0
+                local pi: u64 = 0
+                while pi < kctx.pair_count do
+                    local key: u32 = kern_pair_key(&pairs_a[pi])
+                    local first_delta: i16 = pairs_a[pi].delta
+                    local first_l: u16 = pairs_a[pi].left_gid
+                    local first_r: u16 = pairs_a[pi].right_gid
+                    pi += 1
+                    while pi < kctx.pair_count and kern_pair_key(&pairs_a[pi]) == key do
+                        pi += 1
+                    end
+                    if first_delta ~= 0 then
+                        pairs_a[uniq_cnt].left_gid = first_l
+                        pairs_a[uniq_cnt].right_gid = first_r
+                        pairs_a[uniq_cnt].delta = first_delta
+                        pairs_a[uniq_cnt].reserved = 0
+                        uniq_cnt += 1
+                    end
+                end
+
+                if uniq_cnt > 0 then
+                    local half_p: u64 = max_pairs >> 1
+                    local rep_tmp: *fmt.KernPair = ((pairs_b as usize) + ((half_p * 8) as usize)) as *fmt.KernPair
+                    local n_left, n_right = build_kern_class_matrix(kw, glyph_count, pairs_a as *const fmt.KernPair, uniq_cnt, pairs_b, rep_tmp)
+
+                    local cls_stride: u64 = fmt.align_up_4(glyph_count as u64)
+                    local mat_bytes: u64 = fmt.align_up_4((n_left as u64) * (n_right as u64) * 2)
+                    local cm_total: u64 = 8 + cls_stride + cls_stride + mat_bytes
+                    local sp_total: u64 = 4 + uniq_cnt * fmt.KERN_PAIR_SIZE
+
+                    if n_left > 0 and n_right > 0 and cm_total <= sp_total then
+                        kern_format = fmt.KERN_CLASS_MATRIX
+                        kern_off = fcur
+                        kern_len = cm_total
+                        if (face_off + kern_off + kern_len) > dcap then
+                            return fmt.ERR_BUFFER_TOO_SMALL
+                        end
+                        zero_bytes(((face_ptr as usize) + (kern_off as usize)) as *u8, kern_len)
+                        write_u16_le(face_ptr, kern_off, n_left as u16)
+                        write_u16_le(face_ptr, kern_off + 2, n_right as u16)
+                        write_u32_le(face_ptr, kern_off + 4, 0)
+                        copy_bytes(((face_ptr as usize) + ((kern_off + 8) as usize)) as *u8, &kw.class_left[0], glyph_count as u64)
+                        copy_bytes(((face_ptr as usize) + ((kern_off + 8 + cls_stride) as usize)) as *u8, &kw.class_right[0], glyph_count as u64)
+                        local mat_abs: u64 = kern_off + 8 + cls_stride + cls_stride
+                        local m_cells: u64 = (n_left as u64) * (n_right as u64)
+                        local m_i: u64 = 0
+                        while m_i < m_cells do
+                            write_i16_le(face_ptr, mat_abs + m_i * 2, kw.matrix[m_i])
+                            m_i += 1
+                        end
+                        fcur = fmt.align_up_4(kern_off + kern_len)
+                    else
+                        kern_format = fmt.KERN_SORTED_PAIRS
+                        kern_off = fcur
+                        kern_len = sp_total
+                        if (face_off + kern_off + kern_len) > dcap then
+                            return fmt.ERR_BUFFER_TOO_SMALL
+                        end
+                        write_u32_le(face_ptr, kern_off, uniq_cnt as u32)
+                        local p_i: u64 = 0
+                        while p_i < uniq_cnt do
+                            local po: u64 = kern_off + 4 + p_i * fmt.KERN_PAIR_SIZE
+                            write_u16_le(face_ptr, po, pairs_a[p_i].left_gid)
+                            write_u16_le(face_ptr, po + 2, pairs_a[p_i].right_gid)
+                            write_i16_le(face_ptr, po + 4, pairs_a[p_i].delta)
+                            write_u16_le(face_ptr, po + 6, 0)
+                            p_i += 1
+                        end
+                        fcur = fmt.align_up_4(kern_off + kern_len)
+                    end
+                end
+            end
+        end
+
+        // Pad face payload to 4-byte boundary
+        local face_len: u64 = fmt.align_up_4(fcur)
+        local total_bytes: u64 = face_off + face_len
+        if total_bytes > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+        while fcur < face_len do
+            face_ptr[fcur] = 0
+            fcur += 1
+        end
+
+        // 10. Populate FaceHeader, FaceDirEntry, FileHeader & CRC32C
+        local face_flags: u32 = 0
+        if is_mono then face_flags = face_flags | fmt.FACE_FLAG_MONOSPACE end
+        if kern_format ~= fmt.KERN_NONE then face_flags = face_flags | fmt.FACE_FLAG_HAS_KERN end
+
+        local fh: *fmt.FaceHeader = face_ptr as *fmt.FaceHeader
+        fh.family_off = 0
+        fh.family_len = fam_len as u16
+        fh.style_len = sty_len as u16
+        fh.style_off = fam_len as u32
+        fh.license_off = 0
+        fh.license_len = 0
+        fh.role = role
+        fh.slant = slant
+        fh.weight = weight
+        fh.width_class = sf.width_class
+        fh.kern_format = kern_format
+        fh.upem = sf.upem
+        fh.ascent = sf.ascent
+        fh.descent = sf.descent
+        fh.line_gap = sf.line_gap
+        fh.x_height = sf.x_height
+        fh.cap_height = sf.cap_height
+        fh.underline_pos = sf.underline_pos
+        fh.underline_thick = sf.underline_thick
+        fh.blue_overshoot = blue_overshoot
+        fh.msdf_density = 0
+        fh.msdf_pxrange = 0
+        fh.flags = face_flags as u16
+        fh.glyph_count = glyph_count
+        fh.cmap_off = cmap_off as u32
+        fh.cmap_len = cmap_len as u32
+        fh.glyphs_off = glyphs_off as u32
+        fh.glyphs_len = glyphs_len as u32
+        fh.outlines_off = outlines_off as u32
+        fh.outlines_len = outlines_len as u32
+        fh.kern_off = kern_off as u32
+        fh.kern_len = kern_len as u32
+        fh.msdf_off = 0
+        fh.msdf_len = 0
+        fh.reserved = 0
+
+        local fde: *fmt.FaceDirEntry = ((dst as usize) + (fmt.FILE_HEADER_SIZE as usize)) as *fmt.FaceDirEntry
+        fde.face_off = face_off as u32
+        fde.face_len = face_len as u32
+        fde.role = role
+        fde.slant = slant
+        fde.weight = weight
+        fde.flags = face_flags
+
+        local hdr: *fmt.FileHeader = dst as *fmt.FileHeader
+        hdr.magic = fmt.GFNT_MAGIC
+        hdr.version = fmt.GFNT_VERSION
+        hdr.face_count = 1
+        hdr.flags = fmt.PACK_FLAG_HAS_CRC
+        hdr.total_bytes = total_bytes as u32
+        hdr.crc32c = 0
+        hdr.face_dir_off = fmt.FILE_HEADER_SIZE as u32
+        hdr.strings_off = strings_off as u32
+        hdr.strings_len = strings_len as u32
+        hdr.reserved[0] = 0
+        hdr.reserved[1] = 0
+        hdr.reserved[2] = 0
+        hdr.reserved[3] = 0
+
+        hdr.crc32c = fmt.compute_pack_crc32c(dst as *const u8, total_bytes)
+
+        // 11. Self-verify before returning success
+        local vst: u64 = fmt.verify_pack(dst as *const u8, total_bytes)
+        if vst ~= fmt.OK then
+            return vst
+        end
+
+        params.out_bytes = total_bytes
+        return fmt.OK
+    end
+
+    // ========================================================================
+    // Multi-Face Pack Merger (1..16 verified GFNT v2 packs -> 1 canonical pack)
+    // ========================================================================
+
+    function find_or_append_string(
+        tbl: *u8,
+        tbl_len: *u64,
+        tbl_cap: u64,
+        src: *const u8,
+        slen: u64
+    ): (u32, bool)
+        if slen == 0 then
+            return 0, true
+        end
+        local cur_len: u64 = tbl_len.*
+        // Deduplicate against existing string table bytes
+        if slen <= cur_len then
+            local lim: u64 = cur_len - slen
+            local pos: u64 = 0
+            while pos <= lim do
+                local matched: bool = true
+                local j: u64 = 0
+                while j < slen do
+                    if tbl[pos + j] ~= src[j] then
+                        matched = false
+                        break
+                    end
+                    j += 1
+                end
+                if matched then
+                    return pos as u32, true
+                end
+                pos += 1
+            end
+        end
+        if slen > (tbl_cap - cur_len) then
+            return 0, false
+        end
+        copy_bytes(((tbl as usize) + (cur_len as usize)) as *u8, src, slen)
+        tbl_len.* = cur_len + slen
+        return cur_len as u32, true
+    end
+
+    export function merge_packs(params: *MergeParams): u64
+        if params == nil or params.inputs == nil or params.dst == nil then
+            return fmt.ERR_INVALID_ARG
+        end
+        params.out_bytes = 0
+        if params.input_count == 0 or params.input_count > (fmt.MAX_FACES as u64) then
+            return fmt.ERR_TOO_MANY_FACES
+        end
+
+        // 1. Verify every input pack and count total faces
+        local total_faces: u64 = 0
+        local ii: u64 = 0
+        while ii < params.input_count do
+            local inp: *const MergeInput = &params.inputs[ii]
+            local vst: u64 = fmt.verify_pack(inp.data, inp.len)
+            if vst ~= fmt.OK then
+                return vst
+            end
+            local fc: u64 = read_u16_le(inp.data, 6) as u64
+            total_faces += fc
+            if total_faces > (fmt.MAX_FACES as u64) then
+                return fmt.ERR_TOO_MANY_FACES
+            end
+            ii += 1
+        end
+
+        local dst: *u8 = params.dst
+        local dcap: u64 = params.dst_cap
+        local strings_off: u64 = fmt.FILE_HEADER_SIZE + total_faces * fmt.FACE_DIR_SIZE
+        if strings_off > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+        zero_bytes(dst, strings_off)
+
+        // 2. Build deduplicated merged string table directly at dst + strings_off
+        local max_str_cap: u64 = fmt.MAX_STRINGS_LEN as u64
+        if (dcap - strings_off) < max_str_cap then
+            max_str_cap = dcap - strings_off
+        end
+        local str_dst: *u8 = ((dst as usize) + (strings_off as usize)) as *u8
+        local strings_len: u64 = 0
+
+        local fam_offs: [16]u32
+        local sty_offs: [16]u32
+        local lic_offs: [16]u32
+
+        local f_idx: u64 = 0
+        ii = 0
+        while ii < params.input_count do
+            local inp: *const MergeInput = &params.inputs[ii]
+            local in_fc: u64 = read_u16_le(inp.data, 6) as u64
+            local in_str_off: u64 = read_u32_le(inp.data, 24) as u64
+            local in_str_ptr: *const u8 = ((inp.data as usize) + (in_str_off as usize)) as *const u8
+
+            local fi: u64 = 0
+            while fi < in_fc do
+                local dir_off: u64 = fmt.FILE_HEADER_SIZE + fi * fmt.FACE_DIR_SIZE
+                local in_face_off: u64 = read_u32_le(inp.data, dir_off) as u64
+                local in_fh: *const fmt.FaceHeader = ((inp.data as usize) + (in_face_off as usize)) as *const fmt.FaceHeader
+
+                local fo, ok1 = find_or_append_string(
+                    str_dst, &strings_len, max_str_cap,
+                    ((in_str_ptr as usize) + (in_fh.family_off as usize)) as *const u8,
+                    in_fh.family_len as u64
+                )
+                if not ok1 then return fmt.ERR_BAD_STRINGS end
+                local so, ok2 = find_or_append_string(
+                    str_dst, &strings_len, max_str_cap,
+                    ((in_str_ptr as usize) + (in_fh.style_off as usize)) as *const u8,
+                    in_fh.style_len as u64
+                )
+                if not ok2 then return fmt.ERR_BAD_STRINGS end
+                local lo, ok3 = find_or_append_string(
+                    str_dst, &strings_len, max_str_cap,
+                    ((in_str_ptr as usize) + (in_fh.license_off as usize)) as *const u8,
+                    in_fh.license_len as u64
+                )
+                if not ok3 then return fmt.ERR_BAD_STRINGS end
+
+                fam_offs[f_idx] = fo
+                sty_offs[f_idx] = so
+                lic_offs[f_idx] = lo
+                f_idx += 1
+                fi += 1
+            end
+            ii += 1
+        end
+
+        local cur: u64 = fmt.align_up_4(strings_off + strings_len)
+        if cur > dcap then
+            return fmt.ERR_BUFFER_TOO_SMALL
+        end
+        local pad_i: u64 = strings_off + strings_len
+        while pad_i < cur do
+            dst[pad_i] = 0
+            pad_i += 1
+        end
+
+        // 3. Copy each face payload and patch FaceDirEntry + FaceHeader string offsets
+        f_idx = 0
+        ii = 0
+        while ii < params.input_count do
+            local inp: *const MergeInput = &params.inputs[ii]
+            local in_fc: u64 = read_u16_le(inp.data, 6) as u64
+            local fi: u64 = 0
+            while fi < in_fc do
+                local in_dir_off: u64 = fmt.FILE_HEADER_SIZE + fi * fmt.FACE_DIR_SIZE
+                local in_face_off: u64 = read_u32_le(inp.data, in_dir_off) as u64
+                local in_face_len: u64 = read_u32_le(inp.data, in_dir_off + 4) as u64
+                local padded_len: u64 = fmt.align_up_4(in_face_len)
+
+                if cur > dcap or padded_len > (dcap - cur) then
+                    return fmt.ERR_BUFFER_TOO_SMALL
+                end
+                local dst_face: *u8 = ((dst as usize) + (cur as usize)) as *u8
+                local src_face: *const u8 = ((inp.data as usize) + (in_face_off as usize)) as *const u8
+                copy_bytes(dst_face, src_face, in_face_len)
+                local p: u64 = in_face_len
+                while p < padded_len do
+                    dst_face[p] = 0
+                    p += 1
+                end
+
+                // Patch FaceHeader string offsets
+                local out_fh: *fmt.FaceHeader = dst_face as *fmt.FaceHeader
+                out_fh.family_off = fam_offs[f_idx]
+                out_fh.style_off = sty_offs[f_idx]
+                out_fh.license_off = lic_offs[f_idx]
+
+                // Write FaceDirEntry
+                local out_fde: *fmt.FaceDirEntry = ((dst as usize) + ((fmt.FILE_HEADER_SIZE + f_idx * fmt.FACE_DIR_SIZE) as usize)) as *fmt.FaceDirEntry
+                out_fde.face_off = cur as u32
+                out_fde.face_len = padded_len as u32
+                out_fde.role = out_fh.role
+                out_fde.slant = out_fh.slant
+                out_fde.weight = out_fh.weight
+                out_fde.flags = out_fh.flags as u32
+
+                cur += padded_len
+                f_idx += 1
+                fi += 1
+            end
+            ii += 1
+        end
+
+        // 4. Write FileHeader, CRC32C & self-verify
+        local hdr: *fmt.FileHeader = dst as *fmt.FileHeader
+        hdr.magic = fmt.GFNT_MAGIC
+        hdr.version = fmt.GFNT_VERSION
+        hdr.face_count = total_faces as u16
+        hdr.flags = fmt.PACK_FLAG_HAS_CRC
+        hdr.total_bytes = cur as u32
+        hdr.crc32c = 0
+        hdr.face_dir_off = fmt.FILE_HEADER_SIZE as u32
+        hdr.strings_off = strings_off as u32
+        hdr.strings_len = strings_len as u32
+        hdr.reserved[0] = 0
+        hdr.reserved[1] = 0
+        hdr.reserved[2] = 0
+        hdr.reserved[3] = 0
+
+        hdr.crc32c = fmt.compute_pack_crc32c(dst as *const u8, cur)
+
+        local final_st: u64 = fmt.verify_pack(dst as *const u8, cur)
+        if final_st ~= fmt.OK then
+            return final_st
+        end
+
+        params.out_bytes = cur
+        return fmt.OK
+    end
+
+end

@@ -1,0 +1,1745 @@
+// user/gfnt/core/sfnt.hydro — Freestanding Dual-Arch WOFF1 Unpacker & SFNT/TrueType/GPOS/kern Parser
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/gfnt/core/sfnt.hydro -o user/gfnt/core/sfnt.asm
+
+import "user/gfnt/core/format.hydro" as fmt
+import "std/compress/deflate.asm" as deflate
+
+export const SFNT_MAGIC_TTF: u32   = 0x00010000
+export const SFNT_MAGIC_TRUE: u32  = 0x74727565 // "true"
+export const SFNT_MAGIC_OTTO: u32  = 0x4F54544F // "OTTO"
+export const SFNT_MAGIC_TTCF: u32  = 0x74746366 // "ttcf"
+export const WOFF1_MAGIC: u32      = 0x774F4646 // "wOFF"
+
+// SFNT 4-byte tags (big-endian u32)
+const TAG_HEAD: u32 = 0x68656164 // "head"
+const TAG_HHEA: u32 = 0x68686561 // "hhea"
+const TAG_MAXP: u32 = 0x6D617870 // "maxp"
+const TAG_HMTX: u32 = 0x686D7478 // "hmtx"
+const TAG_CMAP: u32 = 0x636D6170 // "cmap"
+const TAG_OS2: u32  = 0x4F532F32 // "OS/2"
+const TAG_NAME: u32 = 0x6E616D65 // "name"
+const TAG_POST: u32 = 0x706F7374 // "post"
+const TAG_LOCA: u32 = 0x6C6F6361 // "loca"
+const TAG_GLYF: u32 = 0x676C7966 // "glyf"
+const TAG_CFF: u32  = 0x43464620 // "CFF "
+const TAG_GPOS: u32 = 0x47504F53 // "GPOS"
+const TAG_KERN: u32 = 0x6B65726E // "kern"
+const TAG_FVAR: u32 = 0x66766172 // "fvar"
+
+// Soft error code when a single glyph exceeds GFNT outline limits (64 contours / 512 points)
+export const ERR_GLYPH_LIMIT: u64 = 100
+
+const MAX_COMPOUND_DEPTH: u32 = 16
+const MAX_GPOS_LOOKUPS: u32   = 1024
+
+export struct TableSpan
+    off: u32
+    len: u32
+end
+const assert(sizeof(TableSpan) == 8)
+
+export struct SfntFont
+    data:            *const u8
+    len:             u64
+    tbl_head:        TableSpan
+    tbl_hhea:        TableSpan
+    tbl_maxp:        TableSpan
+    tbl_hmtx:        TableSpan
+    tbl_cmap:        TableSpan
+    tbl_os2:         TableSpan
+    tbl_name:        TableSpan
+    tbl_post:        TableSpan
+    tbl_loca:        TableSpan
+    tbl_glyf:        TableSpan
+    tbl_cff:         TableSpan
+    tbl_gpos:        TableSpan
+    tbl_kern:        TableSpan
+    upem:            u16
+    num_glyphs:      u16
+    num_hmetrics:    u16
+    loca_fmt:        i16
+    ascent:          i16
+    descent:         i16
+    line_gap:        i16
+    x_height:        i16
+    cap_height:      i16
+    underline_pos:   i16
+    underline_thick: i16
+    weight:          u16
+    slant:           u8
+    width_class:     u8
+    is_monospace:    u8
+    is_cff:          u8
+    family_len:      u16
+    style_len:       u16
+    family:          [64]u8
+    style:           [64]u8
+end
+
+export struct CmapEntry
+    codepoint: u32
+    orig_gid:  u16
+    _pad:      u16
+end
+const assert(sizeof(CmapEntry) == 8)
+
+export struct KernExtractCtx
+    orig_first_pgid: *const u16 // length: sfnt.num_glyphs (0xFFFF = not in repertoire)
+    pgid_next_same:  *const u16 // length: packed glyph_count (0xFFFF = end of list)
+    active_orig:     *const u16 // list of distinct active orig_gids
+    active_count:    u32
+    _pad0:           u32
+    out_pairs:       *fmt.KernPair
+    pair_cap:        u64
+    pair_count:      u64
+    scratch:         *u8        // temp arrays for GPOS Format 2 right-class grouping
+    scratch_cap:     u64
+end
+
+struct CompoundFrame
+    gid:        u32
+    cur_off:    u32
+    end_off:    u32
+    _pad:       u32
+    // Affine transform in Q14 (1.0 = 16384): x' = (a*x + c*y)/16384 + tx
+    a:          i64
+    b:          i64
+    c:          i64
+    d:          i64
+    tx:         i64
+    ty:         i64
+end
+
+struct SimpleGlyphParams
+    data:         *const u8
+    off0:         u64
+    off1:         u64
+    ncont:        u32
+    _pad:         u32
+    a:            i64
+    b:            i64
+    c:            i64
+    d:            i64
+    tx:           i64
+    ty:           i64
+    points:       *fmt.OutlinePoint
+    contour_lens: *u16
+    contour_cnt:  u32
+    point_cnt:    u32
+end
+
+region text
+
+    // ========================================================================
+    // Big-Endian Safe Readers & Writers
+    // ========================================================================
+
+    export function read_u16_be(data: *const u8, off: u64): u16
+        local b0: u32 = data[off] as u32
+        local b1: u32 = data[off + 1] as u32
+        return ((b0 << 8) | b1) as u16
+    end
+
+    export function read_i16_be(data: *const u8, off: u64): i16
+        return read_u16_be(data, off) as i16
+    end
+
+    export function read_u32_be(data: *const u8, off: u64): u32
+        local b0: u32 = data[off] as u32
+        local b1: u32 = data[off + 1] as u32
+        local b2: u32 = data[off + 2] as u32
+        local b3: u32 = data[off + 3] as u32
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    end
+
+    function write_u16_be(dst: *u8, off: u64, val: u16)
+        dst[off] = (val >> 8) as u8
+        dst[off + 1] = (val & 0xFF) as u8
+    end
+
+    function write_u32_be(dst: *u8, off: u64, val: u32)
+        dst[off] = (val >> 24) as u8
+        dst[off + 1] = ((val >> 16) & 0xFF) as u8
+        dst[off + 2] = ((val >> 8) & 0xFF) as u8
+        dst[off + 3] = (val & 0xFF) as u8
+    end
+
+    function span_ok(off: u64, span_len: u64, total_len: u64): bool
+        if off > total_len then
+            return false
+        end
+        if span_len > (total_len - off) then
+            return false
+        end
+        return true
+    end
+
+    function copy_bytes(dst: *u8, src: *const u8, n: u64)
+        local i: u64 = 0
+        while i < n do
+            dst[i] = src[i]
+            i += 1
+        end
+    end
+
+    function zero_bytes(dst: *u8, n: u64)
+        local i: u64 = 0
+        while i < n do
+            dst[i] = 0
+            i += 1
+        end
+    end
+
+    // ========================================================================
+    // WOFF 1.0 Unpacker -> In-Memory SFNT Buffer
+    // ========================================================================
+
+    // Unpacks WOFF1 into sfnt_dst[0..sfnt_cap). Needs 8192 B in deflate_scratch.
+    // Returns (sfnt_len, status).
+    export function unpack_woff1(
+        woff: *const u8,
+        woff_len: u64,
+        sfnt_dst: *u8,
+        sfnt_cap: u64,
+        deflate_scratch: *u8
+    ): (u64, u64)
+        if woff == nil or sfnt_dst == nil or deflate_scratch == nil or woff_len < 44 then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+        local sig: u32 = read_u32_be(woff, 0)
+        if sig ~= WOFF1_MAGIC then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+        local flavor: u32 = read_u32_be(woff, 4)
+        if flavor ~= SFNT_MAGIC_TTF and flavor ~= SFNT_MAGIC_TRUE and flavor ~= SFNT_MAGIC_OTTO then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+        local decl_len: u64 = read_u32_be(woff, 8) as u64
+        local num_tables: u32 = read_u16_be(woff, 12) as u32
+        local reserved: u16 = read_u16_be(woff, 14)
+        local total_sfnt: u64 = read_u32_be(woff, 16) as u64
+
+        if reserved ~= 0 or decl_len > woff_len or decl_len < 44 then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+        if num_tables == 0 or num_tables > 128 then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+        local dir_bytes: u64 = (num_tables as u64) * 20
+        if not span_ok(44, dir_bytes, decl_len) then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+        if total_sfnt > fmt.MAX_TOTAL_BYTES then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+
+        local sfnt_hdr_bytes: u64 = 12 + (num_tables as u64) * 16
+        if sfnt_hdr_bytes > sfnt_cap then
+            return 0, fmt.ERR_SCRATCH_TOO_SMALL
+        end
+
+        // Compute SFNT Offset Table searchRange / entrySelector / rangeShift
+        local entry_sel: u16 = 0
+        local max_pow2: u32 = 1
+        while (max_pow2 << 1) <= num_tables do
+            max_pow2 = max_pow2 << 1
+            entry_sel += 1
+        end
+        local search_range: u16 = (max_pow2 * 16) as u16
+        local range_shift: u16 = ((num_tables * 16) - (max_pow2 * 16)) as u16
+
+        write_u32_be(sfnt_dst, 0, flavor)
+        write_u16_be(sfnt_dst, 4, num_tables as u16)
+        write_u16_be(sfnt_dst, 6, search_range)
+        write_u16_be(sfnt_dst, 8, entry_sel)
+        write_u16_be(sfnt_dst, 10, range_shift)
+
+        local cursor: u64 = sfnt_hdr_bytes
+        local i: u64 = 0
+        while i < (num_tables as u64) do
+            local eoff: u64 = 44 + i * 20
+            local tag: u32 = read_u32_be(woff, eoff)
+            local tbl_off: u64 = read_u32_be(woff, eoff + 4) as u64
+            local comp_len: u64 = read_u32_be(woff, eoff + 8) as u64
+            local orig_len: u64 = read_u32_be(woff, eoff + 12) as u64
+            local orig_csum: u32 = read_u32_be(woff, eoff + 16)
+
+            if comp_len > orig_len then
+                return 0, fmt.ERR_BAD_WOFF
+            end
+            if not span_ok(tbl_off, comp_len, decl_len) then
+                return 0, fmt.ERR_BAD_WOFF
+            end
+            local padded_len: u64 = fmt.align_up_4(orig_len)
+            if not span_ok(cursor, padded_len, sfnt_cap) then
+                return 0, fmt.ERR_SCRATCH_TOO_SMALL
+            end
+
+            local src_ptr: *const u8 = ((woff as usize) + (tbl_off as usize)) as *const u8
+            local dst_ptr: *u8 = ((sfnt_dst as usize) + (cursor as usize)) as *u8
+
+            if comp_len == orig_len then
+                copy_bytes(dst_ptr, src_ptr, orig_len)
+            else
+                local dec_len, dec_ok = deflate.zlib_decompress(
+                    src_ptr,
+                    comp_len as usize,
+                    dst_ptr,
+                    orig_len as usize,
+                    deflate_scratch
+                )
+                if not dec_ok or (dec_len as u64) ~= orig_len then
+                    return 0, fmt.ERR_BAD_WOFF
+                end
+            end
+
+            // Zero pad bytes to 4-byte boundary
+            local p: u64 = orig_len
+            while p < padded_len do
+                dst_ptr[p] = 0
+                p += 1
+            end
+
+            // Write 16-byte SFNT Table Record
+            local rec_off: u64 = 12 + i * 16
+            write_u32_be(sfnt_dst, rec_off, tag)
+            write_u32_be(sfnt_dst, rec_off + 4, orig_csum)
+            write_u32_be(sfnt_dst, rec_off + 8, cursor as u32)
+            write_u32_be(sfnt_dst, rec_off + 12, orig_len as u32)
+
+            cursor += padded_len
+            i += 1
+        end
+
+        if cursor ~= total_sfnt then
+            return 0, fmt.ERR_BAD_WOFF
+        end
+
+        return cursor, fmt.OK
+    end
+
+    // ========================================================================
+    // SFNT `name` Table UTF-8 Extractor
+    // ========================================================================
+
+    function append_utf8_cp(dst: *u8, cap: u64, pos: u64, cp: u32): u64
+        if cp == 0 then
+            return pos
+        end
+        if cp < 0x80 then
+            if (pos + 1) <= cap then
+                dst[pos] = cp as u8
+                return pos + 1
+            end
+        elseif cp < 0x800 then
+            if (pos + 2) <= cap then
+                dst[pos] = (0xC0 | (cp >> 6)) as u8
+                dst[pos + 1] = (0x80 | (cp & 0x3F)) as u8
+                return pos + 2
+            end
+        elseif cp < 0x10000 then
+            if (pos + 3) <= cap then
+                dst[pos] = (0xE0 | (cp >> 12)) as u8
+                dst[pos + 1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+                dst[pos + 2] = (0x80 | (cp & 0x3F)) as u8
+                return pos + 3
+            end
+        end
+        return pos
+    end
+
+    function extract_name_string(
+        data: *const u8,
+        tbl_off: u64,
+        tbl_len: u64,
+        target_id: u16,
+        dst: *u8,
+        dst_cap: u64
+    ): u16
+        if tbl_len < 6 then
+            return 0
+        end
+        local count: u64 = read_u16_be(data, tbl_off + 2) as u64
+        local str_off_rel: u64 = read_u16_be(data, tbl_off + 4) as u64
+        if str_off_rel > tbl_len or (6 + count * 12) > tbl_len then
+            return 0
+        end
+        local str_base: u64 = tbl_off + str_off_rel
+
+        // Priority: 3 = Win Unicode English (pid=3, eid=1/10, lang=0x0409),
+        //           2 = Win/Unicode any lang (pid=3 or pid=0),
+        //           1 = Mac Roman ASCII (pid=1, eid=0)
+        local best_prio: u32 = 0
+        local best_is_u16: bool = false
+        local best_off: u64 = 0
+        local best_len: u64 = 0
+
+        local i: u64 = 0
+        while i < count do
+            local roff: u64 = tbl_off + 6 + i * 12
+            local pid: u16 = read_u16_be(data, roff)
+            local eid: u16 = read_u16_be(data, roff + 2)
+            local lang: u16 = read_u16_be(data, roff + 4)
+            local nid: u16 = read_u16_be(data, roff + 6)
+            local slen: u64 = read_u16_be(data, roff + 8) as u64
+            local soff: u64 = read_u16_be(data, roff + 10) as u64
+
+            if nid == target_id and slen > 0 and span_ok(str_off_rel + soff, slen, tbl_len) then
+                local prio: u32 = 0
+                local is_u16: bool = false
+                if pid == 3 and (eid == 1 or eid == 10) then
+                    is_u16 = true
+                    if lang == 0x0409 then
+                        prio = 3
+                    else
+                        prio = 2
+                    end
+                elseif pid == 0 then
+                    is_u16 = true
+                    prio = 2
+                elseif pid == 1 and eid == 0 then
+                    is_u16 = false
+                    prio = 1
+                end
+
+                if prio > best_prio then
+                    best_prio = prio
+                    best_is_u16 = is_u16
+                    best_off = str_base + soff
+                    best_len = slen
+                end
+            end
+            i += 1
+        end
+
+        if best_prio == 0 then
+            return 0
+        end
+
+        local out_pos: u64 = 0
+        if best_is_u16 then
+            local k: u64 = 0
+            while (k + 1) < best_len do
+                local cu: u32 = read_u16_be(data, best_off + k) as u32
+                out_pos = append_utf8_cp(dst, dst_cap, out_pos, cu)
+                k += 2
+            end
+        else
+            local k: u64 = 0
+            while k < best_len and out_pos < dst_cap do
+                local ch: u8 = data[best_off + k]
+                if ch >= 0x20 and ch < 0x7F then
+                    dst[out_pos] = ch
+                    out_pos += 1
+                end
+                k += 1
+            end
+        end
+        return out_pos as u16
+    end
+
+    // ========================================================================
+    // SFNT Top-Level Table Directory & Metadata Parser
+    // ========================================================================
+
+    export function parse_sfnt_font(data: *const u8, len: u64, out: *SfntFont): u64
+        zero_bytes(out as *u8, sizeof(SfntFont) as u64)
+        out.data = data
+        out.len = len
+
+        if data == nil or len < 12 then
+            return fmt.ERR_BAD_SFNT
+        end
+        local sfnt_ver: u32 = read_u32_be(data, 0)
+        if sfnt_ver == SFNT_MAGIC_TTCF then
+            return fmt.ERR_UNSUPPORTED_FORMAT
+        end
+        if sfnt_ver ~= SFNT_MAGIC_TTF and sfnt_ver ~= SFNT_MAGIC_TRUE and sfnt_ver ~= SFNT_MAGIC_OTTO then
+            return fmt.ERR_UNSUPPORTED_FORMAT
+        end
+
+        local num_tables: u64 = read_u16_be(data, 4) as u64
+        if num_tables == 0 or num_tables > 256 then
+            return fmt.ERR_BAD_SFNT
+        end
+        if not span_ok(12, num_tables * 16, len) then
+            return fmt.ERR_BAD_SFNT
+        end
+
+        local i: u64 = 0
+        while i < num_tables do
+            local roff: u64 = 12 + i * 16
+            local tag: u32 = read_u32_be(data, roff)
+            local toff: u32 = read_u32_be(data, roff + 8)
+            local tlen: u32 = read_u32_be(data, roff + 12)
+            if not span_ok(toff as u64, tlen as u64, len) then
+                return fmt.ERR_BAD_SFNT
+            end
+
+            if tag == TAG_FVAR then
+                return fmt.ERR_VARIABLE_FONT
+            elseif tag == TAG_HEAD then
+                out.tbl_head.off = toff
+                out.tbl_head.len = tlen
+            elseif tag == TAG_HHEA then
+                out.tbl_hhea.off = toff
+                out.tbl_hhea.len = tlen
+            elseif tag == TAG_MAXP then
+                out.tbl_maxp.off = toff
+                out.tbl_maxp.len = tlen
+            elseif tag == TAG_HMTX then
+                out.tbl_hmtx.off = toff
+                out.tbl_hmtx.len = tlen
+            elseif tag == TAG_CMAP then
+                out.tbl_cmap.off = toff
+                out.tbl_cmap.len = tlen
+            elseif tag == TAG_OS2 then
+                out.tbl_os2.off = toff
+                out.tbl_os2.len = tlen
+            elseif tag == TAG_NAME then
+                out.tbl_name.off = toff
+                out.tbl_name.len = tlen
+            elseif tag == TAG_POST then
+                out.tbl_post.off = toff
+                out.tbl_post.len = tlen
+            elseif tag == TAG_LOCA then
+                out.tbl_loca.off = toff
+                out.tbl_loca.len = tlen
+            elseif tag == TAG_GLYF then
+                out.tbl_glyf.off = toff
+                out.tbl_glyf.len = tlen
+            elseif tag == TAG_CFF then
+                out.tbl_cff.off = toff
+                out.tbl_cff.len = tlen
+            elseif tag == TAG_GPOS then
+                out.tbl_gpos.off = toff
+                out.tbl_gpos.len = tlen
+            elseif tag == TAG_KERN then
+                out.tbl_kern.off = toff
+                out.tbl_kern.len = tlen
+            end
+            i += 1
+        end
+
+        // Required core tables
+        if out.tbl_head.len < 54 or out.tbl_hhea.len < 36 or out.tbl_maxp.len < 6
+            or out.tbl_hmtx.len < 4 or out.tbl_cmap.len < 4 then
+            return fmt.ERR_BAD_SFNT
+        end
+
+        // Outline table presence: glyf+loca OR CFF
+        if out.tbl_glyf.len > 0 and out.tbl_loca.len > 0 then
+            out.is_cff = 0
+        elseif out.tbl_cff.len > 0 then
+            out.is_cff = 1
+        else
+            return fmt.ERR_UNSUPPORTED_FORMAT
+        end
+
+        // head
+        local head_off: u64 = out.tbl_head.off as u64
+        out.upem = read_u16_be(data, head_off + 18)
+        out.loca_fmt = read_i16_be(data, head_off + 50)
+        if out.upem < fmt.MIN_UPEM or out.upem > fmt.MAX_UPEM then
+            return fmt.ERR_BAD_SFNT
+        end
+        if out.is_cff == 0 and out.loca_fmt ~= 0 and out.loca_fmt ~= 1 then
+            return fmt.ERR_BAD_SFNT
+        end
+
+        // hhea
+        local hhea_off: u64 = out.tbl_hhea.off as u64
+        out.ascent = read_i16_be(data, hhea_off + 4)
+        out.descent = read_i16_be(data, hhea_off + 6)
+        out.line_gap = read_i16_be(data, hhea_off + 8)
+        out.num_hmetrics = read_u16_be(data, hhea_off + 34)
+        if out.num_hmetrics == 0 then
+            return fmt.ERR_BAD_SFNT
+        end
+
+        // maxp
+        local maxp_off: u64 = out.tbl_maxp.off as u64
+        out.num_glyphs = read_u16_be(data, maxp_off + 4)
+        if out.num_glyphs == 0 then
+            return fmt.ERR_BAD_SFNT
+        end
+        if out.num_hmetrics > out.num_glyphs then
+            out.num_hmetrics = out.num_glyphs
+        end
+
+        // Validate hmtx minimum size
+        local hmtx_needed: u64 = (out.num_hmetrics as u64) * 4
+        if hmtx_needed > (out.tbl_hmtx.len as u64) then
+            return fmt.ERR_BAD_SFNT
+        end
+
+        // Validate loca size for TrueType
+        if out.is_cff == 0 then
+            local loca_entry_sz: u64 = 4
+            if out.loca_fmt == 0 then
+                loca_entry_sz = 2
+            end
+            local loca_needed: u64 = ((out.num_glyphs as u64) + 1) * loca_entry_sz
+            if loca_needed > (out.tbl_loca.len as u64) then
+                return fmt.ERR_BAD_SFNT
+            end
+        end
+
+        // Defaults for OS/2-derived fields
+        out.weight = 400
+        out.slant = fmt.SLANT_UPRIGHT
+        out.width_class = fmt.WIDTH_NORMAL
+        out.is_monospace = 0
+        out.x_height = (((out.upem as u32) * 532) >> 10) as i16   // ~0.52 * upem
+        out.cap_height = (((out.upem as u32) * 717) >> 10) as i16 // ~0.70 * upem
+
+        if out.tbl_os2.len >= 78 then
+            local os2_off: u64 = out.tbl_os2.off as u64
+            local os2_ver: u16 = read_u16_be(data, os2_off)
+            local wt: u16 = read_u16_be(data, os2_off + 4)
+            if wt >= fmt.MIN_WEIGHT and wt <= fmt.MAX_WEIGHT then
+                out.weight = wt
+            end
+            local wc: u16 = read_u16_be(data, os2_off + 6)
+            if wc >= 1 and wc <= 3 then
+                out.width_class = fmt.WIDTH_CONDENSED
+            elseif wc >= 7 and wc <= 9 then
+                out.width_class = fmt.WIDTH_EXPANDED
+            end
+            local panose_prop: u8 = data[os2_off + 35]
+            if panose_prop == 9 then
+                out.is_monospace = 1
+            end
+            local fs_sel: u16 = read_u16_be(data, os2_off + 62)
+            if (fs_sel & 1) ~= 0 then
+                out.slant = fmt.SLANT_ITALIC
+            elseif (fs_sel & 512) ~= 0 then
+                out.slant = fmt.SLANT_OBLIQUE
+            end
+            if out.ascent <= 0 then
+                out.ascent = read_i16_be(data, os2_off + 68)
+            end
+            if out.descent > 0 then
+                out.descent = read_i16_be(data, os2_off + 70)
+            end
+            if os2_ver >= 2 and out.tbl_os2.len >= 90 then
+                local xh: i16 = read_i16_be(data, os2_off + 86)
+                local ch: i16 = read_i16_be(data, os2_off + 88)
+                if xh > 0 then
+                    out.x_height = xh
+                end
+                if ch > 0 then
+                    out.cap_height = ch
+                end
+            end
+        end
+
+        // Sanitize vertical metrics against GFNT invariants
+        if out.ascent <= 0 then
+            out.ascent = (((out.upem as u32) * 819) >> 10) as i16 // ~0.8 * upem
+        end
+        if out.descent > 0 then
+            out.descent = -out.descent
+        end
+        if out.line_gap < 0 then
+            out.line_gap = 0
+        end
+        if out.x_height < 0 then
+            out.x_height = 0
+        end
+        if out.cap_height < 0 then
+            out.cap_height = 0
+        end
+
+        // post table: underline & fixed pitch
+        if out.tbl_post.len >= 16 then
+            local post_off: u64 = out.tbl_post.off as u64
+            out.underline_pos = read_i16_be(data, post_off + 8)
+            out.underline_thick = read_i16_be(data, post_off + 10)
+            if read_u32_be(data, post_off + 12) ~= 0 then
+                out.is_monospace = 1
+            end
+        end
+
+        // name table: prefer typographic family/style (16/17), fallback to legacy (1/2)
+        if out.tbl_name.len >= 6 then
+            local noff: u64 = out.tbl_name.off as u64
+            local nlen: u64 = out.tbl_name.len as u64
+            out.family_len = extract_name_string(data, noff, nlen, 16, &out.family[0], 64)
+            if out.family_len == 0 then
+                out.family_len = extract_name_string(data, noff, nlen, 1, &out.family[0], 64)
+            end
+            out.style_len = extract_name_string(data, noff, nlen, 17, &out.style[0], 64)
+            if out.style_len == 0 then
+                out.style_len = extract_name_string(data, noff, nlen, 2, &out.style[0], 64)
+            end
+        end
+
+        return fmt.OK
+    end
+
+    // ========================================================================
+    // `hmtx` Lookup
+    // ========================================================================
+
+    export function read_hmtx(sfnt: *const SfntFont, orig_gid: u32): (u16, i16)
+        local off: u64 = sfnt.tbl_hmtx.off as u64
+        local hlen: u64 = sfnt.tbl_hmtx.len as u64
+        if orig_gid < (sfnt.num_hmetrics as u32) then
+            local pos: u64 = (orig_gid as u64) * 4
+            if (pos + 4) <= hlen then
+                return read_u16_be(sfnt.data, off + pos), read_i16_be(sfnt.data, off + pos + 2)
+            end
+            return 0, 0
+        end
+        local last_pos: u64 = ((sfnt.num_hmetrics as u64) - 1) * 4
+        local adv: u16 = read_u16_be(sfnt.data, off + last_pos)
+        local lsb_pos: u64 = (sfnt.num_hmetrics as u64) * 4 + ((orig_gid - (sfnt.num_hmetrics as u32)) as u64) * 2
+        if (lsb_pos + 2) <= hlen then
+            return adv, read_i16_be(sfnt.data, off + lsb_pos)
+        end
+        return adv, 0
+    end
+
+    // ========================================================================
+    // `cmap` Parser (Prefers Format 12 Full Unicode, Fallback Format 4 BMP)
+    // ========================================================================
+
+    // Populates out_entries[0..cap) with (codepoint, orig_gid). Returns (count, status).
+    export function parse_sfnt_cmap(
+        sfnt: *const SfntFont,
+        out_entries: *CmapEntry,
+        cap: u64
+    ): (u64, u64)
+        local data: *const u8 = sfnt.data
+        local coff: u64 = sfnt.tbl_cmap.off as u64
+        local clen: u64 = sfnt.tbl_cmap.len as u64
+        if clen < 4 then
+            return 0, fmt.ERR_BAD_SFNT
+        end
+        local nsub: u64 = read_u16_be(data, coff + 2) as u64
+        if not span_ok(4, nsub * 8, clen) then
+            return 0, fmt.ERR_BAD_SFNT
+        end
+
+        local fmt12_rel: u64 = 0
+        local fmt4_rel: u64 = 0
+        local i: u64 = 0
+        while i < nsub do
+            local r: u64 = coff + 4 + i * 8
+            local pid: u16 = read_u16_be(data, r)
+            local eid: u16 = read_u16_be(data, r + 2)
+            local srel: u64 = read_u32_be(data, r + 4) as u64
+            if srel < clen and (clen - srel) >= 2 then
+                local sfmt: u16 = read_u16_be(data, coff + srel)
+                if sfmt == 12 and (pid == 0 or (pid == 3 and eid == 10)) then
+                    fmt12_rel = srel
+                elseif sfmt == 4 and (pid == 0 or (pid == 3 and eid == 1)) then
+                    fmt4_rel = srel
+                end
+            end
+            i += 1
+        end
+
+        local out_cnt: u64 = 0
+        local ng: u64 = sfnt.num_glyphs as u64
+
+        if fmt12_rel ~= 0 then
+            if not span_ok(fmt12_rel, 16, clen) then
+                return 0, fmt.ERR_BAD_SFNT
+            end
+            local sub: u64 = coff + fmt12_rel
+            local ngroups: u64 = read_u32_be(data, sub + 12) as u64
+            if ngroups > 65536 then
+                return 0, fmt.ERR_BAD_SFNT
+            end
+            if not span_ok(fmt12_rel + 16, ngroups * 12, clen) then
+                return 0, fmt.ERR_BAD_SFNT
+            end
+            local g: u64 = 0
+            while g < ngroups and out_cnt < cap do
+                local goff: u64 = sub + 16 + g * 12
+                local sc: u64 = read_u32_be(data, goff) as u64
+                local ec: u64 = read_u32_be(data, goff + 4) as u64
+                local sg: u64 = read_u32_be(data, goff + 8) as u64
+                if sc <= ec and sc <= (fmt.MAX_UNICODE_CP as u64) and sg < ng then
+                    local end_c: u64 = ec
+                    if end_c > (fmt.MAX_UNICODE_CP as u64) then
+                        end_c = fmt.MAX_UNICODE_CP as u64
+                    end
+                    local max_valid_c: u64 = sc + (ng - 1 - sg)
+                    if end_c > max_valid_c then
+                        end_c = max_valid_c
+                    end
+                    local cp: u64 = sc
+                    while cp <= end_c and out_cnt < cap do
+                        local gid: u64 = sg + (cp - sc)
+                        if gid > 0 and gid < ng and cp > 0 then
+                            out_entries[out_cnt].codepoint = cp as u32
+                            out_entries[out_cnt].orig_gid = gid as u16
+                            out_entries[out_cnt]._pad = 0
+                            out_cnt += 1
+                        end
+                        cp += 1
+                    end
+                end
+                g += 1
+            end
+            return out_cnt, fmt.OK
+        elseif fmt4_rel ~= 0 then
+            if not span_ok(fmt4_rel, 14, clen) then
+                return 0, fmt.ERR_BAD_SFNT
+            end
+            local sub: u64 = coff + fmt4_rel
+            local segx2: u64 = read_u16_be(data, sub + 6) as u64
+            if (segx2 & 1) ~= 0 or segx2 == 0 then
+                return 0, fmt.ERR_BAD_SFNT
+            end
+            local seg_cnt: u64 = segx2 >> 1
+            local end_rel: u64 = fmt4_rel + 14
+            local start_rel: u64 = end_rel + segx2 + 2
+            local delta_rel: u64 = start_rel + segx2
+            local range_rel: u64 = delta_rel + segx2
+            if not span_ok(range_rel, segx2, clen) then
+                return 0, fmt.ERR_BAD_SFNT
+            end
+
+            local s: u64 = 0
+            while s < seg_cnt and out_cnt < cap do
+                local ec: u32 = read_u16_be(data, coff + end_rel + s * 2) as u32
+                local sc: u32 = read_u16_be(data, coff + start_rel + s * 2) as u32
+                if sc == 0xFFFF then
+                    break
+                end
+                if sc <= ec then
+                    local delta: i32 = read_i16_be(data, coff + delta_rel + s * 2) as i32
+                    local ro: u64 = read_u16_be(data, coff + range_rel + s * 2) as u64
+                    local cp: u32 = sc
+                    while out_cnt < cap do
+                        local gid: u64 = 0
+                        if ro == 0 then
+                            gid = ((((cp as i32) + delta) & 0xFFFF) as u32) as u64
+                        else
+                            local ptr_rel: u64 = range_rel + s * 2 + ro + ((cp - sc) as u64) * 2
+                            if span_ok(ptr_rel, 2, clen) then
+                                local raw: u32 = read_u16_be(data, coff + ptr_rel) as u32
+                                if raw ~= 0 then
+                                    gid = ((((raw as i32) + delta) & 0xFFFF) as u32) as u64
+                                end
+                            end
+                        end
+                        if gid > 0 and gid < ng and cp > 0 then
+                            out_entries[out_cnt].codepoint = cp
+                            out_entries[out_cnt].orig_gid = gid as u16
+                            out_entries[out_cnt]._pad = 0
+                            out_cnt += 1
+                        end
+                        if cp == ec then
+                            break
+                        end
+                        cp += 1
+                    end
+                end
+                s += 1
+            end
+            return out_cnt, fmt.OK
+        end
+
+        return 0, fmt.ERR_BAD_SFNT
+    end
+
+    // ========================================================================
+    // TrueType `loca` + `glyf` Outline Extractor (Simple + Iterative Compound)
+    // ========================================================================
+
+    function read_loca_range(sfnt: *const SfntFont, gid: u32, out_o0: *u64, out_o1: *u64): bool
+        if gid >= (sfnt.num_glyphs as u32) then
+            return false
+        end
+        local loff: u64 = sfnt.tbl_loca.off as u64
+        local o0: u64 = 0
+        local o1: u64 = 0
+        if sfnt.loca_fmt == 0 then
+            o0 = (read_u16_be(sfnt.data, loff + (gid as u64) * 2) as u64) * 2
+            o1 = (read_u16_be(sfnt.data, loff + ((gid as u64) + 1) * 2) as u64) * 2
+        else
+            o0 = read_u32_be(sfnt.data, loff + (gid as u64) * 4) as u64
+            o1 = read_u32_be(sfnt.data, loff + ((gid as u64) + 1) * 4) as u64
+        end
+        if o0 > o1 or o1 > (sfnt.tbl_glyf.len as u64) then
+            return false
+        end
+        out_o0.* = o0
+        out_o1.* = o1
+        return true
+    end
+
+    function clamp_i16(v: i64): i16
+        if v < -32767 then
+            return -32767
+        elseif v > 32767 then
+            return 32767
+        end
+        return v as i16
+    end
+
+    function append_simple_glyph(p: *SimpleGlyphParams): u64
+        local data: *const u8 = p.data
+        local cur: u64 = p.off0 + 10
+        local end_pos: u64 = p.off1
+        local ncont: u32 = p.ncont
+
+        if ncont > fmt.MAX_CONTOURS then
+            return ERR_GLYPH_LIMIT
+        end
+        if (cur + (ncont as u64) * 2 + 2) > end_pos then
+            return fmt.ERR_BAD_SFNT
+        end
+
+        local end_pts: [64]u16
+        local c: u32 = 0
+        while c < ncont do
+            local ep: u16 = read_u16_be(data, cur + (c as u64) * 2)
+            if c > 0 and ep <= end_pts[(c - 1) as u64] then
+                return fmt.ERR_BAD_SFNT
+            end
+            end_pts[c as u64] = ep
+            c += 1
+        end
+        cur += (ncont as u64) * 2
+
+        local npts: u32 = (end_pts[(ncont - 1) as u64] as u32) + 1
+        if npts > fmt.MAX_POINTS then
+            return ERR_GLYPH_LIMIT
+        end
+
+        local inst_len: u64 = read_u16_be(data, cur) as u64
+        cur += 2
+        if (cur + inst_len) > end_pos then
+            return fmt.ERR_BAD_SFNT
+        end
+        cur += inst_len
+
+        // Unpack flags
+        local flags: [512]u8
+        local fi: u32 = 0
+        while fi < npts do
+            if cur >= end_pos then
+                return fmt.ERR_BAD_SFNT
+            end
+            local fl: u8 = data[cur]
+            cur += 1
+            flags[fi as u64] = fl
+            fi += 1
+            if (fl & 0x08) ~= 0 then
+                if cur >= end_pos then
+                    return fmt.ERR_BAD_SFNT
+                end
+                local rep: u32 = data[cur] as u32
+                cur += 1
+                if (fi + rep) > npts then
+                    return fmt.ERR_BAD_SFNT
+                end
+                local r: u32 = 0
+                while r < rep do
+                    flags[fi as u64] = fl
+                    fi += 1
+                    r += 1
+                end
+            end
+        end
+
+        // Unpack X coordinates
+        local xs: [512]i16
+        local rx: i32 = 0
+        local i: u32 = 0
+        while i < npts do
+            local fl: u8 = flags[i as u64]
+            if (fl & 0x02) ~= 0 then
+                if cur >= end_pos then return fmt.ERR_BAD_SFNT end
+                local dx: i32 = data[cur] as i32
+                cur += 1
+                if (fl & 0x10) ~= 0 then
+                    rx += dx
+                else
+                    rx -= dx
+                end
+            elseif (fl & 0x10) == 0 then
+                if (cur + 2) > end_pos then return fmt.ERR_BAD_SFNT end
+                rx += read_i16_be(data, cur) as i32
+                cur += 2
+            end
+            xs[i as u64] = clamp_i16(rx as i64)
+            i += 1
+        end
+
+        // Unpack Y coordinates
+        local ys: [512]i16
+        local ry: i32 = 0
+        i = 0
+        while i < npts do
+            local fl: u8 = flags[i as u64]
+            if (fl & 0x04) ~= 0 then
+                if cur >= end_pos then return fmt.ERR_BAD_SFNT end
+                local dy: i32 = data[cur] as i32
+                cur += 1
+                if (fl & 0x20) ~= 0 then
+                    ry += dy
+                else
+                    ry -= dy
+                end
+            elseif (fl & 0x20) == 0 then
+                if (cur + 2) > end_pos then return fmt.ERR_BAD_SFNT end
+                ry += read_i16_be(data, cur) as i32
+                cur += 2
+            end
+            ys[i as u64] = clamp_i16(ry as i64)
+            i += 1
+        end
+
+        // Emit transformed contours (each contour must have >= 3 points for GFNT)
+        local s0: u32 = 0
+        c = 0
+        while c < ncont do
+            local e0: u32 = end_pts[c as u64] as u32
+            local clen: u32 = e0 - s0 + 1
+            if clen >= 2 then
+                local need_mid: bool = false
+                if clen == 2 then
+                    local oc0: u8 = flags[s0 as u64] & 1
+                    local oc1: u8 = flags[(s0 + 1) as u64] & 1
+                    if oc0 == 0 or oc1 == 0 then
+                        need_mid = true
+                    end
+                end
+                local emit_len: u32 = clen
+                if need_mid then
+                    emit_len = 3
+                end
+
+                if clen >= 3 or need_mid then
+                    if p.contour_cnt >= fmt.MAX_CONTOURS or (p.point_cnt + emit_len) > fmt.MAX_POINTS then
+                        return ERR_GLYPH_LIMIT
+                    end
+                    local k: u32 = s0
+                    while k <= e0 do
+                        local x_raw: i64 = xs[k as u64] as i64
+                        local y_raw: i64 = ys[k as u64] as i64
+                        local xt: i64 = ((p.a * x_raw + p.c * y_raw + 8192) >> 14) + p.tx
+                        local yt: i64 = ((p.b * x_raw + p.d * y_raw + 8192) >> 14) + p.ty
+                        local dst_pt: *fmt.OutlinePoint = &p.points[p.point_cnt as u64]
+                        dst_pt.x = clamp_i16(xt)
+                        dst_pt.y = clamp_i16(yt)
+                        dst_pt.on_curve = flags[k as u64] & 1
+                        dst_pt.flags = 0
+                        p.point_cnt += 1
+                        k += 1
+                    end
+                    if need_mid then
+                        // Insert explicit midpoint between the 2 points to satisfy clen >= 3
+                        local pt0: *const fmt.OutlinePoint = &p.points[(p.point_cnt - 2) as u64]
+                        local pt1: *const fmt.OutlinePoint = &p.points[(p.point_cnt - 1) as u64]
+                        local mx: i32 = ((pt0.x as i32) + (pt1.x as i32)) >> 1
+                        local my: i32 = ((pt0.y as i32) + (pt1.y as i32)) >> 1
+                        local dst_pt: *fmt.OutlinePoint = &p.points[p.point_cnt as u64]
+                        dst_pt.x = mx as i16
+                        dst_pt.y = my as i16
+                        dst_pt.on_curve = 1
+                        dst_pt.flags = 0
+                        p.point_cnt += 1
+                    end
+                    p.contour_lens[p.contour_cnt as u64] = emit_len as u16
+                    p.contour_cnt += 1
+                end
+            end
+            s0 = e0 + 1
+            c += 1
+        end
+
+        return fmt.OK
+    end
+
+    // Extracts TrueType glyph outline iteratively (resolves compound glyphs up to depth 16, cycle-checked).
+    // out_counts[0] = contour_count, out_counts[1] = total_points.
+    export function extract_glyf_outline(
+        sfnt: *const SfntFont,
+        gid: u32,
+        points: *fmt.OutlinePoint,
+        contour_lens: *u16,
+        out_counts: *u32
+    ): u64
+        out_counts[0] = 0
+        out_counts[1] = 0
+
+        if sfnt == nil or sfnt.is_cff ~= 0 then
+            return fmt.ERR_BAD_SFNT
+        end
+        local data: *const u8 = sfnt.data
+        local glyf_base: u64 = sfnt.tbl_glyf.off as u64
+
+        local frames: [16]CompoundFrame
+        local depth: u32 = 0
+
+        local o0: u64 = 0
+        local o1: u64 = 0
+        if not read_loca_range(sfnt, gid, &o0, &o1) then
+            return fmt.ERR_BAD_SFNT
+        end
+        if o0 == o1 then
+            return fmt.OK
+        end
+        if (o1 - o0) < 10 then
+            return fmt.ERR_BAD_SFNT
+        end
+
+        local sp: SimpleGlyphParams
+        sp.data = data
+        sp.points = points
+        sp.contour_lens = contour_lens
+        sp.contour_cnt = 0
+        sp.point_cnt = 0
+
+        local top_ncont: i16 = read_i16_be(data, glyf_base + o0)
+        if top_ncont == 0 then
+            return fmt.OK
+        elseif top_ncont > 0 then
+            sp.off0 = glyf_base + o0
+            sp.off1 = glyf_base + o1
+            sp.ncont = top_ncont as u32
+            sp.a = 16384
+            sp.b = 0
+            sp.c = 0
+            sp.d = 16384
+            sp.tx = 0
+            sp.ty = 0
+            local st: u64 = append_simple_glyph(&sp)
+            if st ~= fmt.OK then
+                return st
+            end
+            out_counts[0] = sp.contour_cnt
+            out_counts[1] = sp.point_cnt
+            return fmt.OK
+        end
+
+        // Push root compound glyph
+        frames[0].gid = gid
+        frames[0].cur_off = (o0 + 10) as u32
+        frames[0].end_off = o1 as u32
+        frames[0].a = 16384
+        frames[0].b = 0
+        frames[0].c = 0
+        frames[0].d = 16384
+        frames[0].tx = 0
+        frames[0].ty = 0
+        depth = 1
+
+        local comp_steps: u32 = 0
+        while depth > 0 do
+            local f: *CompoundFrame = &frames[(depth - 1) as u64]
+            if f.cur_off == 0xFFFF_FFFF then
+                depth -= 1
+                continue
+            end
+            if comp_steps >= 256 then
+                return fmt.ERR_CYCLE_OR_DEPTH
+            end
+            comp_steps += 1
+
+            local cur: u64 = glyf_base + (f.cur_off as u64)
+            local fend: u64 = glyf_base + (f.end_off as u64)
+
+            if (cur + 4) > fend then
+                return fmt.ERR_BAD_SFNT
+            end
+            local cflags: u16 = read_u16_be(data, cur)
+            local c_gid: u32 = read_u16_be(data, cur + 2) as u32
+            cur += 4
+
+            local arg1: i64 = 0
+            local arg2: i64 = 0
+            if (cflags & 0x01) ~= 0 then
+                if (cur + 4) > fend then return fmt.ERR_BAD_SFNT end
+                arg1 = read_i16_be(data, cur) as i64
+                arg2 = read_i16_be(data, cur + 2) as i64
+                cur += 4
+            else
+                if (cur + 2) > fend then return fmt.ERR_BAD_SFNT end
+                arg1 = (data[cur] as i8) as i64
+                arg2 = (data[cur + 1] as i8) as i64
+                cur += 2
+            end
+
+            local la: i64 = 16384
+            local lb: i64 = 0
+            local lc: i64 = 0
+            local ld: i64 = 16384
+            if (cflags & 0x08) ~= 0 then
+                if (cur + 2) > fend then return fmt.ERR_BAD_SFNT end
+                local s: i64 = read_i16_be(data, cur) as i64
+                la = s
+                ld = s
+                cur += 2
+            elseif (cflags & 0x40) ~= 0 then
+                if (cur + 4) > fend then return fmt.ERR_BAD_SFNT end
+                la = read_i16_be(data, cur) as i64
+                ld = read_i16_be(data, cur + 2) as i64
+                cur += 4
+            elseif (cflags & 0x80) ~= 0 then
+                if (cur + 8) > fend then return fmt.ERR_BAD_SFNT end
+                la = read_i16_be(data, cur) as i64
+                lb = read_i16_be(data, cur + 2) as i64
+                lc = read_i16_be(data, cur + 4) as i64
+                ld = read_i16_be(data, cur + 6) as i64
+                cur += 8
+            end
+
+            local ltx: i64 = 0
+            local lty: i64 = 0
+            if (cflags & 0x02) ~= 0 then
+                ltx = arg1
+                lty = arg2
+            end
+
+            // Compose parent transform * child transform (all in Q14)
+            local ca: i64 = (f.a * la + f.c * lb + 8192) >> 14
+            local cb: i64 = (f.b * la + f.d * lb + 8192) >> 14
+            local cc: i64 = (f.a * lc + f.c * ld + 8192) >> 14
+            local cd: i64 = (f.b * lc + f.d * ld + 8192) >> 14
+            local ctx: i64 = ((f.a * ltx + f.c * lty + 8192) >> 14) + f.tx
+            local cty: i64 = ((f.b * ltx + f.d * lty + 8192) >> 14) + f.ty
+
+            // Mark current frame's next component (do NOT pop until child finishes, keeping full ancestor chain!)
+            if (cflags & 0x20) ~= 0 then
+                f.cur_off = (cur - glyf_base) as u32
+            else
+                f.cur_off = 0xFFFF_FFFF
+            end
+
+            // Cycle check against full active ancestor chain frames[0..depth-1]
+            local anc: u32 = 0
+            while anc < depth do
+                if frames[anc as u64].gid == c_gid then
+                    return fmt.ERR_CYCLE_OR_DEPTH
+                end
+                anc += 1
+            end
+
+            local co0: u64 = 0
+            local co1: u64 = 0
+            if not read_loca_range(sfnt, c_gid, &co0, &co1) then
+                return fmt.ERR_BAD_SFNT
+            end
+            if co0 < co1 then
+                if (co1 - co0) < 10 then
+                    return fmt.ERR_BAD_SFNT
+                end
+                local cncont: i16 = read_i16_be(data, glyf_base + co0)
+                if cncont > 0 then
+                    sp.off0 = glyf_base + co0
+                    sp.off1 = glyf_base + co1
+                    sp.ncont = cncont as u32
+                    sp.a = ca
+                    sp.b = cb
+                    sp.c = cc
+                    sp.d = cd
+                    sp.tx = ctx
+                    sp.ty = cty
+                    local st: u64 = append_simple_glyph(&sp)
+                    if st ~= fmt.OK then
+                        return st
+                    end
+                elseif cncont < 0 then
+                    if depth >= MAX_COMPOUND_DEPTH then
+                        return fmt.ERR_CYCLE_OR_DEPTH
+                    end
+                    frames[depth as u64].gid = c_gid
+                    frames[depth as u64].cur_off = (co0 + 10) as u32
+                    frames[depth as u64].end_off = co1 as u32
+                    frames[depth as u64].a = ca
+                    frames[depth as u64].b = cb
+                    frames[depth as u64].c = cc
+                    frames[depth as u64].d = cd
+                    frames[depth as u64].tx = ctx
+                    frames[depth as u64].ty = cty
+                    depth += 1
+                end
+            end
+        end
+
+        out_counts[0] = sp.contour_cnt
+        out_counts[1] = sp.point_cnt
+        return fmt.OK
+    end
+
+    // ========================================================================
+    // GPOS PairPos (Fmt 1 & Fmt 2 + LookupType 9 Ext) & Legacy `kern` Extractor
+    // ========================================================================
+
+    function popcount8(v: u32): u32
+        local x: u32 = v & 0xFF
+        local c: u32 = 0
+        while x ~= 0 do
+            c += x & 1
+            x = x >> 1
+        end
+        return c
+    end
+
+    function val_rec_size(vf: u16): u64
+        return (popcount8(vf as u32) * 2) as u64
+    end
+
+    function read_xadvance(data: *const u8, pos: u64, lim: u64, vf: u16): i16
+        if (vf & 0x04) == 0 then
+            return 0
+        end
+        local shift: u64 = 0
+        if (vf & 0x01) ~= 0 then
+            shift += 2
+        end
+        if (vf & 0x02) ~= 0 then
+            shift += 2
+        end
+        if (pos + shift + 2) > lim then
+            return 0
+        end
+        return read_i16_be(data, pos + shift)
+    end
+
+    // Lookup glyph in OpenType ClassDef (Format 1 or 2). Returns class (0 if not listed).
+    function class_def_lookup(data: *const u8, cls_off: u64, lim: u64, gid: u32): u32
+        if (cls_off + 2) > lim then
+            return 0
+        end
+        local cfmt: u16 = read_u16_be(data, cls_off)
+        if cfmt == 1 then
+            if (cls_off + 6) > lim then
+                return 0
+            end
+            local sg: u32 = read_u16_be(data, cls_off + 2) as u32
+            local cnt: u32 = read_u16_be(data, cls_off + 4) as u32
+            if gid < sg or (gid - sg) >= cnt then
+                return 0
+            end
+            local off: u64 = cls_off + 6 + ((gid - sg) as u64) * 2
+            if (off + 2) > lim then
+                return 0
+            end
+            return read_u16_be(data, off) as u32
+        elseif cfmt == 2 then
+            if (cls_off + 4) > lim then
+                return 0
+            end
+            local cnt: u64 = read_u16_be(data, cls_off + 2) as u64
+            if not span_ok(cls_off + 4, cnt * 6, lim) then
+                return 0
+            end
+            local lo: u64 = 0
+            local hi: u64 = cnt
+            while lo < hi do
+                local mid: u64 = lo + ((hi - lo) >> 1)
+                local roff: u64 = cls_off + 4 + mid * 6
+                local sg: u32 = read_u16_be(data, roff) as u32
+                local eg: u32 = read_u16_be(data, roff + 2) as u32
+                if gid < sg then
+                    hi = mid
+                elseif gid > eg then
+                    lo = mid + 1
+                else
+                    return read_u16_be(data, roff + 4) as u32
+                end
+            end
+        end
+        return 0
+    end
+
+    // Lookup glyph in OpenType Coverage (Format 1 or 2). Returns (cov_idx, found).
+    function coverage_lookup(data: *const u8, cov_off: u64, lim: u64, gid: u32): (u32, bool)
+        if (cov_off + 4) > lim then
+            return 0, false
+        end
+        local cfmt: u16 = read_u16_be(data, cov_off)
+        if cfmt == 1 then
+            local cnt: u64 = read_u16_be(data, cov_off + 2) as u64
+            if not span_ok(cov_off + 4, cnt * 2, lim) then
+                return 0, false
+            end
+            local lo: u64 = 0
+            local hi: u64 = cnt
+            while lo < hi do
+                local mid: u64 = lo + ((hi - lo) >> 1)
+                local g: u32 = read_u16_be(data, cov_off + 4 + mid * 2) as u32
+                if gid < g then
+                    hi = mid
+                elseif gid > g then
+                    lo = mid + 1
+                else
+                    return mid as u32, true
+                end
+            end
+        elseif cfmt == 2 then
+            local cnt: u64 = read_u16_be(data, cov_off + 2) as u64
+            if not span_ok(cov_off + 4, cnt * 6, lim) then
+                return 0, false
+            end
+            local lo: u64 = 0
+            local hi: u64 = cnt
+            while lo < hi do
+                local mid: u64 = lo + ((hi - lo) >> 1)
+                local roff: u64 = cov_off + 4 + mid * 6
+                local sg: u32 = read_u16_be(data, roff) as u32
+                local eg: u32 = read_u16_be(data, roff + 2) as u32
+                if gid < sg then
+                    hi = mid
+                elseif gid > eg then
+                    lo = mid + 1
+                else
+                    local scov: u32 = read_u16_be(data, roff + 4) as u32
+                    return scov + (gid - sg), true
+                end
+            end
+        end
+        return 0, false
+    end
+
+    // Emit kerning delta for all packed glyph IDs mapped from (orig_g1, orig_g2)
+    function emit_orig_kern_pair(ctx: *KernExtractCtx, num_orig: u32, orig_g1: u32, orig_g2: u32, dx: i16)
+        if orig_g1 >= num_orig or orig_g2 >= num_orig then
+            return
+        end
+        local p1: u16 = ctx.orig_first_pgid[orig_g1 as u64]
+        local p2_start: u16 = ctx.orig_first_pgid[orig_g2 as u64]
+        if p1 == 0xFFFF or p2_start == 0xFFFF then
+            return
+        end
+        while p1 ~= 0xFFFF do
+            local p2: u16 = p2_start
+            while p2 ~= 0xFFFF do
+                if ctx.pair_count < ctx.pair_cap then
+                    local dst: *fmt.KernPair = &ctx.out_pairs[ctx.pair_count]
+                    dst.left_gid = p1
+                    dst.right_gid = p2
+                    dst.delta = dx
+                    dst.reserved = 0
+                    ctx.pair_count += 1
+                end
+                p2 = ctx.pgid_next_same[p2 as u64]
+            end
+            p1 = ctx.pgid_next_same[p1 as u64]
+        end
+    end
+
+    function process_gpos_pairpos(sfnt: *const SfntFont, ctx: *KernExtractCtx, sub_off: u64, lim: u64)
+        local data: *const u8 = sfnt.data
+        local ng: u32 = sfnt.num_glyphs as u32
+        if (sub_off + 10) > lim then
+            return
+        end
+        local pfmt: u16 = read_u16_be(data, sub_off)
+        local cov_rel: u64 = read_u16_be(data, sub_off + 2) as u64
+        local vf1: u16 = read_u16_be(data, sub_off + 4)
+        local vf2: u16 = read_u16_be(data, sub_off + 6)
+        local sz1: u64 = val_rec_size(vf1)
+        local sz2: u64 = val_rec_size(vf2)
+        local cov_off: u64 = sub_off + cov_rel
+        if cov_off >= lim then
+            return
+        end
+
+        if pfmt == 1 then
+            local ps_cnt: u32 = read_u16_be(data, sub_off + 8) as u32
+            if not span_ok(sub_off + 10, (ps_cnt as u64) * 2, lim) then
+                return
+            end
+            local rec_sz: u64 = 2 + sz1 + sz2
+            // Iterate active left glyphs and look them up in Coverage (O(active * log C))
+            local ai: u32 = 0
+            while ai < ctx.active_count do
+                local g1: u32 = ctx.active_orig[ai as u64] as u32
+                local cov_idx, found = coverage_lookup(data, cov_off, lim, g1)
+                if found and cov_idx < ps_cnt then
+                    local ps_rel: u64 = read_u16_be(data, sub_off + 10 + (cov_idx as u64) * 2) as u64
+                    local ps_off: u64 = sub_off + ps_rel
+                    if (ps_off + 2) <= lim then
+                        local pv_cnt: u64 = read_u16_be(data, ps_off) as u64
+                        local cur: u64 = ps_off + 2
+                        if span_ok(cur, pv_cnt * rec_sz, lim) then
+                            local j: u64 = 0
+                            while j < pv_cnt do
+                                local g2: u32 = read_u16_be(data, cur) as u32
+                                if g2 < ng and ctx.orig_first_pgid[g2 as u64] ~= 0xFFFF then
+                                    local dx: i16 = read_xadvance(data, cur + 2, lim, vf1)
+                                    // Emit even dx == 0 so Format 1 explicit exceptions override Format 2!
+                                    emit_orig_kern_pair(ctx, ng, g1, g2, dx)
+                                end
+                                cur += rec_sz
+                                j += 1
+                            end
+                        end
+                    end
+                end
+                ai += 1
+            end
+        elseif pfmt == 2 then
+            if (sub_off + 16) > lim then
+                return
+            end
+            local cd1_off: u64 = sub_off + (read_u16_be(data, sub_off + 8) as u64)
+            local cd2_off: u64 = sub_off + (read_u16_be(data, sub_off + 10) as u64)
+            local c1_cnt: u32 = read_u16_be(data, sub_off + 12) as u32
+            local c2_cnt: u32 = read_u16_be(data, sub_off + 14) as u32
+            if c1_cnt == 0 or c2_cnt == 0 or cd1_off >= lim or cd2_off >= lim then
+                return
+            end
+            local rec_sz: u64 = sz1 + sz2
+            local row_sz: u64 = (c2_cnt as u64) * rec_sz
+            local mat_base: u64 = sub_off + 16
+            if not span_ok(mat_base, (c1_cnt as u64) * row_sz, lim) then
+                return
+            end
+
+            // Partition active right glyphs by class2 using scratch linked lists:
+            // c2_head[c2_cnt] (u32) + active_next[active_count] (u32)
+            local head_bytes: u64 = (c2_cnt as u64) * 4
+            local next_bytes: u64 = (ctx.active_count as u64) * 4
+            if (head_bytes + next_bytes) > ctx.scratch_cap then
+                return
+            end
+            local c2_head: *u32 = ctx.scratch as *u32
+            local act_next: *u32 = ((ctx.scratch as usize) + (head_bytes as usize)) as *u32
+
+            local c2i: u32 = 0
+            while c2i < c2_cnt do
+                c2_head[c2i as u64] = 0xFFFF_FFFF
+                c2i += 1
+            end
+
+            local ai: u32 = 0
+            while ai < ctx.active_count do
+                local g2: u32 = ctx.active_orig[ai as u64] as u32
+                local c2: u32 = class_def_lookup(data, cd2_off, lim, g2)
+                if c2 < c2_cnt then
+                    act_next[ai as u64] = c2_head[c2 as u64]
+                    c2_head[c2 as u64] = ai
+                else
+                    act_next[ai as u64] = 0xFFFF_FFFF
+                end
+                ai += 1
+            end
+
+            // For each covered active left glyph, emit non-zero class2 pairs
+            ai = 0
+            while ai < ctx.active_count do
+                local g1: u32 = ctx.active_orig[ai as u64] as u32
+                local _, cov_ok = coverage_lookup(data, cov_off, lim, g1)
+                if cov_ok then
+                    local c1: u32 = class_def_lookup(data, cd1_off, lim, g1)
+                    if c1 < c1_cnt then
+                        local row_off: u64 = mat_base + (c1 as u64) * row_sz
+                        local c2: u32 = 0
+                        while c2 < c2_cnt do
+                            local head_idx: u32 = c2_head[c2 as u64]
+                            if head_idx ~= 0xFFFF_FFFF then
+                                local dx: i16 = read_xadvance(data, row_off + (c2 as u64) * rec_sz, lim, vf1)
+                                if dx ~= 0 then
+                                    local cur_a: u32 = head_idx
+                                    while cur_a ~= 0xFFFF_FFFF do
+                                        local g2: u32 = ctx.active_orig[cur_a as u64] as u32
+                                        emit_orig_kern_pair(ctx, ng, g1, g2, dx)
+                                        cur_a = act_next[cur_a as u64]
+                                    end
+                                end
+                            end
+                            c2 += 1
+                        end
+                    end
+                end
+                ai += 1
+            end
+        end
+    end
+
+    function extract_gpos_kern(sfnt: *const SfntFont, ctx: *KernExtractCtx)
+        if sfnt.tbl_gpos.len < 10 then
+            return
+        end
+        local data: *const u8 = sfnt.data
+        local goff: u64 = sfnt.tbl_gpos.off as u64
+        local lim: u64 = goff + (sfnt.tbl_gpos.len as u64)
+
+        local feat_off: u64 = goff + (read_u16_be(data, goff + 6) as u64)
+        local lookup_off: u64 = goff + (read_u16_be(data, goff + 8) as u64)
+        if (feat_off + 2) > lim or (lookup_off + 2) > lim then
+            return
+        end
+
+        // Collect all lookup indices referenced by 'kern' features into a 1024-bit bitmap
+        local kern_bits: [128]u8
+        zero_bytes(&kern_bits[0], 128)
+
+        local f_cnt: u64 = read_u16_be(data, feat_off) as u64
+        if not span_ok(feat_off + 2, f_cnt * 6, lim) then
+            return
+        end
+        local fi: u64 = 0
+        while fi < f_cnt do
+            local froff: u64 = feat_off + 2 + fi * 6
+            local ftag: u32 = read_u32_be(data, froff)
+            if ftag == TAG_KERN then
+                local ft_off: u64 = feat_off + (read_u16_be(data, froff + 4) as u64)
+                if (ft_off + 4) <= lim then
+                    local l_cnt: u64 = read_u16_be(data, ft_off + 2) as u64
+                    if span_ok(ft_off + 4, l_cnt * 2, lim) then
+                        local j: u64 = 0
+                        while j < l_cnt do
+                            local lidx: u32 = read_u16_be(data, ft_off + 4 + j * 2) as u32
+                            if lidx < MAX_GPOS_LOOKUPS then
+                                local byte_idx: u64 = (lidx >> 3) as u64
+                                local bit_idx: u32 = lidx & 7
+                                local mask: u8 = 1
+                                local s: u32 = 0
+                                while s < bit_idx do
+                                    mask = mask << 1
+                                    s += 1
+                                end
+                                kern_bits[byte_idx] = kern_bits[byte_idx] | mask
+                            end
+                            j += 1
+                        end
+                    end
+                end
+            end
+            fi += 1
+        end
+
+        // Process kern lookups in ascending order
+        local l_total: u32 = read_u16_be(data, lookup_off) as u32
+        if not span_ok(lookup_off + 2, (l_total as u64) * 2, lim) then
+            return
+        end
+        local lidx: u32 = 0
+        while lidx < l_total and lidx < MAX_GPOS_LOOKUPS do
+            local byte_idx: u64 = (lidx >> 3) as u64
+            local bit_idx: u32 = lidx & 7
+            local mask: u8 = 1
+            local s: u32 = 0
+            while s < bit_idx do
+                mask = mask << 1
+                s += 1
+            end
+            if (kern_bits[byte_idx] & mask) ~= 0 then
+                local l_off: u64 = lookup_off + (read_u16_be(data, lookup_off + 2 + (lidx as u64) * 2) as u64)
+                if (l_off + 6) <= lim then
+                    local ltype: u16 = read_u16_be(data, l_off)
+                    local scnt: u64 = read_u16_be(data, l_off + 4) as u64
+                    if span_ok(l_off + 6, scnt * 2, lim) then
+                        local si: u64 = 0
+                        while si < scnt do
+                            local s_off: u64 = l_off + (read_u16_be(data, l_off + 6 + si * 2) as u64)
+                            if ltype == 2 then
+                                process_gpos_pairpos(sfnt, ctx, s_off, lim)
+                            elseif ltype == 9 and (s_off + 8) <= lim then
+                                local ext_fmt: u16 = read_u16_be(data, s_off)
+                                local ext_type: u16 = read_u16_be(data, s_off + 2)
+                                local ext_rel: u64 = read_u32_be(data, s_off + 4) as u64
+                                if ext_fmt == 1 and ext_type == 2 and (s_off + ext_rel) < lim then
+                                    process_gpos_pairpos(sfnt, ctx, s_off + ext_rel, lim)
+                                end
+                            end
+                            si += 1
+                        end
+                    end
+                end
+            end
+            lidx += 1
+        end
+    end
+
+    function extract_legacy_kern(sfnt: *const SfntFont, ctx: *KernExtractCtx)
+        if sfnt.tbl_kern.len < 4 then
+            return
+        end
+        local data: *const u8 = sfnt.data
+        local koff: u64 = sfnt.tbl_kern.off as u64
+        local lim: u64 = koff + (sfnt.tbl_kern.len as u64)
+        local ng: u32 = sfnt.num_glyphs as u32
+
+        local ver16: u16 = read_u16_be(data, koff)
+        local cur: u64 = 0
+        local ntables: u32 = 0
+        local is_apple: bool = false
+
+        if ver16 == 0 then
+            // Microsoft format: u16 version(0), u16 nTables
+            ntables = read_u16_be(data, koff + 2) as u32
+            cur = koff + 4
+        elseif ver16 == 1 and (koff + 8) <= lim and read_u16_be(data, koff + 2) == 0 then
+            // Apple format: u32 version(0x00010000), u32 nTables
+            ntables = read_u32_be(data, koff + 4)
+            cur = koff + 8
+            is_apple = true
+        else
+            return
+        end
+
+        local ti: u32 = 0
+        while ti < ntables and cur < lim do
+            local sub_len: u64 = 0
+            local sub_fmt: u8 = 0
+            local horiz_ok: bool = false
+            local body_off: u64 = 0
+
+            if not is_apple then
+                if (cur + 6) > lim then break end
+                sub_len = read_u16_be(data, cur + 2) as u64
+                local cov: u16 = read_u16_be(data, cur + 4)
+                sub_fmt = (cov >> 8) as u8
+                horiz_ok = ((cov & 1) ~= 0) and ((cov & 2) == 0) and ((cov & 4) == 0)
+                body_off = cur + 6
+            else
+                if (cur + 8) > lim then break end
+                sub_len = read_u32_be(data, cur) as u64
+                local cov: u16 = read_u16_be(data, cur + 4)
+                sub_fmt = (cov & 0xFF) as u8
+                horiz_ok = ((cov & 0x8000) == 0) and ((cov & 0x4000) == 0)
+                body_off = cur + 8
+            end
+
+            if sub_len < 6 or (cur + sub_len) > lim then
+                break
+            end
+
+            if sub_fmt == 0 and horiz_ok and (body_off + 8) <= (cur + sub_len) then
+                local npairs: u64 = read_u16_be(data, body_off) as u64
+                local pcur: u64 = body_off + 8
+                if span_ok(pcur, npairs * 6, cur + sub_len) then
+                    local pi: u64 = 0
+                    while pi < npairs do
+                        local g1: u32 = read_u16_be(data, pcur) as u32
+                        local g2: u32 = read_u16_be(data, pcur + 2) as u32
+                        local dx: i16 = read_i16_be(data, pcur + 4)
+                        if dx ~= 0 then
+                            emit_orig_kern_pair(ctx, ng, g1, g2, dx)
+                        end
+                        pcur += 6
+                        pi += 1
+                    end
+                end
+            end
+
+            cur += sub_len
+            ti += 1
+        end
+    end
+
+    export function extract_sfnt_kern(sfnt: *const SfntFont, ctx: *KernExtractCtx): u64
+        ctx.pair_count = 0
+        if sfnt == nil or ctx == nil then
+            return fmt.ERR_INVALID_ARG
+        end
+        extract_gpos_kern(sfnt, ctx)
+        extract_legacy_kern(sfnt, ctx)
+        return fmt.OK
+    end
+
+end

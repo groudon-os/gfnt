@@ -1,0 +1,889 @@
+// user/gfnt/core/format.hydro — GFNT v2 Authoritative Binary Format, Verifier & Query Helpers
+// Spec: docs/spec/16-gfnt-font-format.md
+// Compiled by: ../kyogre/hydro compile -t portable -I . user/gfnt/core/format.hydro -o user/gfnt/core/format.asm
+
+import "std/hash/crc32c.asm" as crc32c
+
+// ============================================================================
+// Normative GFNT v2 Constants
+// ============================================================================
+
+export const GFNT_MAGIC: u32        = 0x544E4647 // "GFNT" little-endian
+export const GFNT_VERSION: u16      = 2
+
+// FileHeader.flags
+export const PACK_FLAG_HAS_CRC: u32 = 1 << 0
+
+// FaceDirEntry.role / FaceHeader.role
+export const ROLE_SANS: u8          = 0
+export const ROLE_SERIF: u8         = 1
+export const ROLE_MONO: u8          = 2
+export const ROLE_DISPLAY: u8       = 3
+export const ROLE_SYMBOL: u8        = 4
+export const ROLE_MAX: u8           = 4
+
+// FaceDirEntry.slant / FaceHeader.slant
+export const SLANT_UPRIGHT: u8      = 0
+export const SLANT_ITALIC: u8       = 1
+export const SLANT_OBLIQUE: u8      = 2
+export const SLANT_MAX: u8          = 2
+
+// FaceHeader.width_class
+export const WIDTH_NORMAL: u8       = 0
+export const WIDTH_CONDENSED: u8    = 1
+export const WIDTH_EXPANDED: u8     = 2
+export const WIDTH_MAX: u8          = 2
+
+// FaceDirEntry.flags / FaceHeader.flags
+export const FACE_FLAG_MONOSPACE: u32 = 1 << 0
+export const FACE_FLAG_HAS_KERN: u32  = 1 << 1
+export const FACE_FLAG_HAS_MSDF: u32  = 1 << 2
+export const FACE_FLAGS_KNOWN: u32    = 0x7
+
+// FaceHeader.kern_format
+export const KERN_NONE: u8          = 0
+export const KERN_CLASS_MATRIX: u8  = 1
+export const KERN_SORTED_PAIRS: u8  = 2
+
+// Sentinel for unused hstem0/hstem1
+export const HSTEM_UNUSED: i16      = -32768
+
+// Normative Resource Limits (Spec 16 Section 5)
+export const MAX_TOTAL_BYTES: u64   = 64 * 1024 * 1024 // 64 MiB
+export const MAX_FACES: u32         = 16
+export const MAX_STRINGS_LEN: u32   = 65536
+export const MIN_UPEM: u16          = 64
+export const MAX_UPEM: u16          = 16384
+export const MIN_WEIGHT: u16        = 100
+export const MAX_WEIGHT: u16        = 900
+export const MAX_GLYPHS: u32        = 65535
+export const MAX_CONTOURS: u32      = 64
+export const MAX_POINTS: u32        = 512
+export const MAX_KERN_CLASSES: u32  = 255
+export const MAX_UNICODE_CP: u32    = 0x10FFFF
+
+export const FILE_HEADER_SIZE: u64  = 48
+export const FACE_DIR_SIZE: u64     = 16
+export const FACE_HEADER_SIZE: u64  = 96
+export const CMAP_HEADER_SIZE: u64  = 260 // u16 ascii[128] + u32 run_count
+export const CODEPOINT_RUN_SIZE: u64 = 12
+export const GLYPH_ENTRY_SIZE: u64  = 24
+export const OUTLINE_POINT_SIZE: u64 = 6
+export const KERN_PAIR_SIZE: u64    = 8
+
+// Status & Error Codes
+export const OK: u64                     = 0
+export const ERR_BAD_PACK: u64           = 1
+export const ERR_TRUNCATED: u64          = 2
+export const ERR_BAD_MAGIC: u64          = 3
+export const ERR_BAD_VERSION: u64        = 4
+export const ERR_BAD_CRC: u64            = 5
+export const ERR_BAD_FACE_COUNT: u64     = 6
+export const ERR_BAD_STRINGS: u64        = 7
+export const ERR_BAD_FACE_DIR: u64       = 8
+export const ERR_BAD_FACE_HEADER: u64    = 9
+export const ERR_BAD_CMAP: u64           = 10
+export const ERR_BAD_GLYPHS: u64         = 11
+export const ERR_BAD_OUTLINE: u64        = 12
+export const ERR_BAD_KERN: u64           = 13
+export const ERR_BAD_MSDF: u64           = 14
+export const ERR_UNSUPPORTED_FORMAT: u64 = 20
+export const ERR_VARIABLE_FONT: u64      = 21
+export const ERR_BAD_WOFF: u64           = 22
+export const ERR_BAD_SFNT: u64           = 23
+export const ERR_BAD_CFF: u64            = 24
+export const ERR_BUFFER_TOO_SMALL: u64   = 25
+export const ERR_SCRATCH_TOO_SMALL: u64  = 26
+export const ERR_TOO_MANY_FACES: u64     = 27
+export const ERR_INVALID_ARG: u64        = 28
+export const ERR_CYCLE_OR_DEPTH: u64     = 29
+
+// ============================================================================
+// Normative Binary Structures (layout=c, Exact Size & Offset Proofs)
+// ============================================================================
+
+export struct FileHeader
+    magic:        u32
+    version:      u16
+    face_count:   u16
+    flags:        u32
+    total_bytes:  u32
+    crc32c:       u32
+    face_dir_off: u32
+    strings_off:  u32
+    strings_len:  u32
+    reserved:     [4]u32
+end
+const assert(sizeof(FileHeader) == 48)
+const assert(offsetof(FileHeader, magic) == 0)
+const assert(offsetof(FileHeader, version) == 4)
+const assert(offsetof(FileHeader, face_count) == 6)
+const assert(offsetof(FileHeader, flags) == 8)
+const assert(offsetof(FileHeader, total_bytes) == 12)
+const assert(offsetof(FileHeader, crc32c) == 16)
+const assert(offsetof(FileHeader, face_dir_off) == 20)
+const assert(offsetof(FileHeader, strings_off) == 24)
+const assert(offsetof(FileHeader, strings_len) == 28)
+const assert(offsetof(FileHeader, reserved) == 32)
+
+export struct FaceDirEntry
+    face_off: u32
+    face_len: u32
+    role:     u8
+    slant:    u8
+    weight:   u16
+    flags:    u32
+end
+const assert(sizeof(FaceDirEntry) == 16)
+const assert(offsetof(FaceDirEntry, face_off) == 0)
+const assert(offsetof(FaceDirEntry, face_len) == 4)
+const assert(offsetof(FaceDirEntry, role) == 8)
+const assert(offsetof(FaceDirEntry, slant) == 9)
+const assert(offsetof(FaceDirEntry, weight) == 10)
+const assert(offsetof(FaceDirEntry, flags) == 12)
+
+export struct FaceHeader
+    family_off:      u32
+    family_len:      u16
+    style_len:       u16
+    style_off:       u32
+    license_off:     u32
+    license_len:     u16
+    role:            u8
+    slant:           u8
+    weight:          u16
+    width_class:     u8
+    kern_format:     u8
+    upem:            u16
+    ascent:          i16
+    descent:         i16
+    line_gap:        i16
+    x_height:        i16
+    cap_height:      i16
+    underline_pos:   i16
+    underline_thick: i16
+    blue_overshoot:  i16
+    msdf_density:    u16
+    msdf_pxrange:    u16
+    flags:           u16
+    glyph_count:     u32
+    cmap_off:        u32
+    cmap_len:        u32
+    glyphs_off:      u32
+    glyphs_len:      u32
+    outlines_off:    u32
+    outlines_len:    u32
+    kern_off:        u32
+    kern_len:        u32
+    msdf_off:        u32
+    msdf_len:        u32
+    reserved:        u32
+end
+const assert(sizeof(FaceHeader) == 96)
+const assert(offsetof(FaceHeader, family_off) == 0)
+const assert(offsetof(FaceHeader, family_len) == 4)
+const assert(offsetof(FaceHeader, style_len) == 6)
+const assert(offsetof(FaceHeader, style_off) == 8)
+const assert(offsetof(FaceHeader, license_off) == 12)
+const assert(offsetof(FaceHeader, license_len) == 16)
+const assert(offsetof(FaceHeader, role) == 18)
+const assert(offsetof(FaceHeader, slant) == 19)
+const assert(offsetof(FaceHeader, weight) == 20)
+const assert(offsetof(FaceHeader, width_class) == 22)
+const assert(offsetof(FaceHeader, kern_format) == 23)
+const assert(offsetof(FaceHeader, upem) == 24)
+const assert(offsetof(FaceHeader, ascent) == 26)
+const assert(offsetof(FaceHeader, descent) == 28)
+const assert(offsetof(FaceHeader, line_gap) == 30)
+const assert(offsetof(FaceHeader, x_height) == 32)
+const assert(offsetof(FaceHeader, cap_height) == 34)
+const assert(offsetof(FaceHeader, underline_pos) == 36)
+const assert(offsetof(FaceHeader, underline_thick) == 38)
+const assert(offsetof(FaceHeader, blue_overshoot) == 40)
+const assert(offsetof(FaceHeader, msdf_density) == 42)
+const assert(offsetof(FaceHeader, msdf_pxrange) == 44)
+const assert(offsetof(FaceHeader, flags) == 46)
+const assert(offsetof(FaceHeader, glyph_count) == 48)
+const assert(offsetof(FaceHeader, cmap_off) == 52)
+const assert(offsetof(FaceHeader, cmap_len) == 56)
+const assert(offsetof(FaceHeader, glyphs_off) == 60)
+const assert(offsetof(FaceHeader, glyphs_len) == 64)
+const assert(offsetof(FaceHeader, outlines_off) == 68)
+const assert(offsetof(FaceHeader, outlines_len) == 72)
+const assert(offsetof(FaceHeader, kern_off) == 76)
+const assert(offsetof(FaceHeader, kern_len) == 80)
+const assert(offsetof(FaceHeader, msdf_off) == 84)
+const assert(offsetof(FaceHeader, msdf_len) == 88)
+const assert(offsetof(FaceHeader, reserved) == 92)
+
+export struct CodepointRun
+    cp_start:  u32
+    count:     u32
+    gid_start: u32
+end
+const assert(sizeof(CodepointRun) == 12)
+const assert(offsetof(CodepointRun, cp_start) == 0)
+const assert(offsetof(CodepointRun, count) == 4)
+const assert(offsetof(CodepointRun, gid_start) == 8)
+
+export struct GlyphEntry
+    advance_w:   u16
+    lsb:         i16
+    x0:          i16
+    y0:          i16
+    x1:          i16
+    y1:          i16
+    hstem0:      i16
+    hstem1:      i16
+    outline_off: u32
+    outline_len: u32
+end
+const assert(sizeof(GlyphEntry) == 24)
+const assert(offsetof(GlyphEntry, advance_w) == 0)
+const assert(offsetof(GlyphEntry, lsb) == 2)
+const assert(offsetof(GlyphEntry, x0) == 4)
+const assert(offsetof(GlyphEntry, y0) == 6)
+const assert(offsetof(GlyphEntry, x1) == 8)
+const assert(offsetof(GlyphEntry, y1) == 10)
+const assert(offsetof(GlyphEntry, hstem0) == 12)
+const assert(offsetof(GlyphEntry, hstem1) == 14)
+const assert(offsetof(GlyphEntry, outline_off) == 16)
+const assert(offsetof(GlyphEntry, outline_len) == 20)
+
+export struct OutlinePoint
+    x:        i16
+    y:        i16
+    on_curve: u8
+    flags:    u8
+end
+const assert(sizeof(OutlinePoint) == 6)
+const assert(offsetof(OutlinePoint, x) == 0)
+const assert(offsetof(OutlinePoint, y) == 2)
+const assert(offsetof(OutlinePoint, on_curve) == 4)
+const assert(offsetof(OutlinePoint, flags) == 5)
+
+export struct KernPair
+    left_gid:  u16
+    right_gid: u16
+    delta:     i16
+    reserved:  u16
+end
+const assert(sizeof(KernPair) == 8)
+const assert(offsetof(KernPair, left_gid) == 0)
+const assert(offsetof(KernPair, right_gid) == 2)
+const assert(offsetof(KernPair, delta) == 4)
+const assert(offsetof(KernPair, reserved) == 6)
+
+region text
+
+    // ========================================================================
+    // Alignment & Little-Endian Safe Byte Helpers
+    // ========================================================================
+
+    export function align_up_4(value: u64): u64
+        local mask: u64 = 0xFFFF_FFFF_FFFF_FFFC
+        return (value + 3) & mask
+    end
+
+    function read_u16_le(base: *const u8, off: u64): u16
+        local b0: u32 = base[off] as u32
+        local b1: u32 = base[off + 1] as u32
+        return (b0 | (b1 << 8)) as u16
+    end
+
+    function read_i16_le(base: *const u8, off: u64): i16
+        return read_u16_le(base, off) as i16
+    end
+
+    function read_u32_le(base: *const u8, off: u64): u32
+        local b0: u32 = base[off] as u32
+        local b1: u32 = base[off + 1] as u32
+        local b2: u32 = base[off + 2] as u32
+        local b3: u32 = base[off + 3] as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    end
+
+    function span_in_bounds(off: u64, span_len: u64, limit: u64): bool
+        if off > limit then
+            return false
+        end
+        if span_len > (limit - off) then
+            return false
+        end
+        return true
+    end
+
+    // Compute Castagnoli CRC32C over [0..len) with bytes [16..20) treated as 0
+    export function compute_pack_crc32c(data: *const u8, len: u64): u32
+        if data == nil or len < FILE_HEADER_SIZE then
+            return 0
+        end
+        local zeros: [4]u8
+        zeros[0] = 0
+        zeros[1] = 0
+        zeros[2] = 0
+        zeros[3] = 0
+        local crc: u32 = crc32c.update(0, data, 16)
+        crc = crc32c.update(crc, &zeros[0], 4)
+        local tail_ptr: *const u8 = ((data as usize) + 20) as *const u8
+        crc = crc32c.update(crc, tail_ptr, (len - 20) as usize)
+        return crc
+    end
+
+    // ========================================================================
+    // Internal Section Validators
+    // ========================================================================
+
+    function verify_cmap_section(face_ptr: *const u8, cmap_off: u64, cmap_len: u64, glyph_count: u32): u64
+        if cmap_len < CMAP_HEADER_SIZE then
+            return ERR_BAD_CMAP
+        end
+        local cmap_ptr: *const u8 = ((face_ptr as usize) + (cmap_off as usize)) as *const u8
+
+        // Check ASCII[128] entries
+        for i in 0 ..< 128 do
+            local gid: u32 = read_u16_le(cmap_ptr, (i as u64) * 2) as u32
+            if gid >= glyph_count then
+                return ERR_BAD_CMAP
+            end
+        end
+
+        local run_count: u64 = read_u32_le(cmap_ptr, 256) as u64
+        local runs_bytes: u64 = run_count * CODEPOINT_RUN_SIZE
+        if run_count > 0x110000 then
+            return ERR_BAD_CMAP
+        end
+        if not span_in_bounds(CMAP_HEADER_SIZE, runs_bytes, cmap_len) then
+            return ERR_BAD_CMAP
+        end
+
+        local prev_end: u64 = 0x80
+        local r: u64 = 0
+        while r < run_count do
+            local roff: u64 = CMAP_HEADER_SIZE + r * CODEPOINT_RUN_SIZE
+            local cp_start: u64 = read_u32_le(cmap_ptr, roff) as u64
+            local count: u64 = read_u32_le(cmap_ptr, roff + 4) as u64
+            local gid_start: u64 = read_u32_le(cmap_ptr, roff + 8) as u64
+
+            if count == 0 then
+                return ERR_BAD_CMAP
+            end
+            if cp_start < prev_end then
+                return ERR_BAD_CMAP
+            end
+            if count > ((MAX_UNICODE_CP as u64) + 1) then
+                return ERR_BAD_CMAP
+            end
+            local cp_end: u64 = cp_start + count
+            if cp_end > ((MAX_UNICODE_CP as u64) + 1) then
+                return ERR_BAD_CMAP
+            end
+            if gid_start >= (glyph_count as u64) then
+                return ERR_BAD_CMAP
+            end
+            if count > ((glyph_count as u64) - gid_start) then
+                return ERR_BAD_CMAP
+            end
+
+            prev_end = cp_end
+            r += 1
+        end
+        return OK
+    end
+
+    function verify_glyphs_and_outlines(
+        face_ptr: *const u8,
+        glyphs_off: u64,
+        glyphs_len: u64,
+        outlines_off: u64,
+        outlines_len: u64,
+        glyph_count: u32
+    ): u64
+        local expected_glyphs_len: u64 = (glyph_count as u64) * GLYPH_ENTRY_SIZE
+        if glyphs_len ~= expected_glyphs_len then
+            return ERR_BAD_GLYPHS
+        end
+
+        local glyphs_ptr: *const u8 = ((face_ptr as usize) + (glyphs_off as usize)) as *const u8
+        local outlines_ptr: *const u8 = ((face_ptr as usize) + (outlines_off as usize)) as *const u8
+
+        local g: u64 = 0
+        while g < (glyph_count as u64) do
+            local entry_off: u64 = g * GLYPH_ENTRY_SIZE
+            local o_off: u64 = read_u32_le(glyphs_ptr, entry_off + 16) as u64
+            local o_len: u64 = read_u32_le(glyphs_ptr, entry_off + 20) as u64
+
+            if o_len == 0 then
+                if o_off ~= 0 then
+                    return ERR_BAD_OUTLINE
+                end
+            else
+                if (o_off & 1) ~= 0 then
+                    return ERR_BAD_OUTLINE
+                end
+                if not span_in_bounds(o_off, o_len, outlines_len) then
+                    return ERR_BAD_OUTLINE
+                end
+                if o_len < 4 then
+                    return ERR_BAD_OUTLINE
+                end
+
+                local contour_count: u64 = read_u16_le(outlines_ptr, o_off) as u64
+                local total_points: u64 = read_u16_le(outlines_ptr, o_off + 2) as u64
+                if contour_count == 0 or contour_count > (MAX_CONTOURS as u64) then
+                    return ERR_BAD_OUTLINE
+                end
+                if total_points < 3 or total_points > (MAX_POINTS as u64) then
+                    return ERR_BAD_OUTLINE
+                end
+
+                local hdr_bytes: u64 = 4 + contour_count * 2
+                if (contour_count & 1) ~= 0 then
+                    hdr_bytes += 2
+                end
+                local pts_bytes: u64 = total_points * OUTLINE_POINT_SIZE
+                if o_len < (hdr_bytes + pts_bytes) then
+                    return ERR_BAD_OUTLINE
+                end
+
+                // Verify sum of contour_lens == total_points and each contour >= 3
+                local sum_pts: u64 = 0
+                local c: u64 = 0
+                while c < contour_count do
+                    local clen: u64 = read_u16_le(outlines_ptr, o_off + 4 + c * 2) as u64
+                    if clen < 3 then
+                        return ERR_BAD_OUTLINE
+                    end
+                    sum_pts += clen
+                    c += 1
+                end
+                if sum_pts ~= total_points then
+                    return ERR_BAD_OUTLINE
+                end
+
+                // Verify OutlinePoint flags & on_curve
+                local pts_base: u64 = o_off + hdr_bytes
+                local p: u64 = 0
+                while p < total_points do
+                    local oc: u8 = outlines_ptr[pts_base + p * OUTLINE_POINT_SIZE + 4]
+                    local fl: u8 = outlines_ptr[pts_base + p * OUTLINE_POINT_SIZE + 5]
+                    if oc > 1 or fl ~= 0 then
+                        return ERR_BAD_OUTLINE
+                    end
+                    p += 1
+                end
+            end
+
+            g += 1
+        end
+        return OK
+    end
+
+    function verify_kern_section(
+        face_ptr: *const u8,
+        kern_format: u8,
+        kern_off: u64,
+        kern_len: u64,
+        glyph_count: u32,
+        has_kern_flag: bool
+    ): u64
+        if kern_format == KERN_NONE then
+            if kern_off ~= 0 or kern_len ~= 0 or has_kern_flag then
+                return ERR_BAD_KERN
+            end
+            return OK
+        end
+
+        if not has_kern_flag then
+            return ERR_BAD_KERN
+        end
+        if kern_off == 0 or kern_len == 0 then
+            return ERR_BAD_KERN
+        end
+
+        local kern_ptr: *const u8 = ((face_ptr as usize) + (kern_off as usize)) as *const u8
+
+        if kern_format == KERN_CLASS_MATRIX then
+            if kern_len < 8 then
+                return ERR_BAD_KERN
+            end
+            local n_left: u64 = read_u16_le(kern_ptr, 0) as u64
+            local n_right: u64 = read_u16_le(kern_ptr, 2) as u64
+            local resv: u32 = read_u32_le(kern_ptr, 4)
+            if resv ~= 0 then
+                return ERR_BAD_KERN
+            end
+            if n_left == 0 or n_left > (MAX_KERN_CLASSES as u64) then
+                return ERR_BAD_KERN
+            end
+            if n_right == 0 or n_right > (MAX_KERN_CLASSES as u64) then
+                return ERR_BAD_KERN
+            end
+
+            local cls_stride: u64 = align_up_4(glyph_count as u64)
+            local mat_bytes: u64 = align_up_4(n_left * n_right * 2)
+            local needed: u64 = 8 + cls_stride + cls_stride + mat_bytes
+            if kern_len < needed then
+                return ERR_BAD_KERN
+            end
+
+            local left_base: u64 = 8
+            local right_base: u64 = 8 + cls_stride
+            local g: u64 = 0
+            while g < (glyph_count as u64) do
+                if (kern_ptr[left_base + g] as u64) >= n_left then
+                    return ERR_BAD_KERN
+                end
+                if (kern_ptr[right_base + g] as u64) >= n_right then
+                    return ERR_BAD_KERN
+                end
+                g += 1
+            end
+            return OK
+        elseif kern_format == KERN_SORTED_PAIRS then
+            if kern_len < 4 then
+                return ERR_BAD_KERN
+            end
+            local pair_count: u64 = read_u32_le(kern_ptr, 0) as u64
+            if pair_count > 8388608 then
+                return ERR_BAD_KERN
+            end
+            if not span_in_bounds(4, pair_count * KERN_PAIR_SIZE, kern_len) then
+                return ERR_BAD_KERN
+            end
+
+            local has_prev: bool = false
+            local prev_key: u32 = 0
+            local i: u64 = 0
+            while i < pair_count do
+                local poff: u64 = 4 + i * KERN_PAIR_SIZE
+                local lg: u32 = read_u16_le(kern_ptr, poff) as u32
+                local rg: u32 = read_u16_le(kern_ptr, poff + 2) as u32
+                local resv: u16 = read_u16_le(kern_ptr, poff + 6)
+                if lg >= glyph_count or rg >= glyph_count or resv ~= 0 then
+                    return ERR_BAD_KERN
+                end
+                local key: u32 = (lg << 16) | rg
+                if has_prev and key <= prev_key then
+                    return ERR_BAD_KERN
+                end
+                prev_key = key
+                has_prev = true
+                i += 1
+            end
+            return OK
+        end
+
+        return ERR_BAD_KERN
+    end
+
+    function verify_face(
+        data: *const u8,
+        total_len: u64,
+        strings_len: u64,
+        dir_off: u64
+    ): u64
+        local face_off: u64 = read_u32_le(data, dir_off) as u64
+        local face_len: u64 = read_u32_le(data, dir_off + 4) as u64
+        local dir_role: u8 = data[dir_off + 8]
+        local dir_slant: u8 = data[dir_off + 9]
+        local dir_weight: u16 = read_u16_le(data, dir_off + 10)
+        local dir_flags: u32 = read_u32_le(data, dir_off + 12)
+
+        if (face_off & 3) ~= 0 or face_len < FACE_HEADER_SIZE then
+            return ERR_BAD_FACE_DIR
+        end
+        if not span_in_bounds(face_off, face_len, total_len) then
+            return ERR_BAD_FACE_DIR
+        end
+        if dir_role > ROLE_MAX or dir_slant > SLANT_MAX then
+            return ERR_BAD_FACE_DIR
+        end
+        if dir_weight < MIN_WEIGHT or dir_weight > MAX_WEIGHT then
+            return ERR_BAD_FACE_DIR
+        end
+        if (dir_flags & (~FACE_FLAGS_KNOWN)) ~= 0 then
+            return ERR_BAD_FACE_DIR
+        end
+
+        local face_ptr: *const u8 = ((data as usize) + (face_off as usize)) as *const u8
+        local fh: *const FaceHeader = face_ptr as *const FaceHeader
+
+        // String spans in file string table
+        if not span_in_bounds(fh.family_off as u64, fh.family_len as u64, strings_len) then
+            return ERR_BAD_FACE_HEADER
+        end
+        if not span_in_bounds(fh.style_off as u64, fh.style_len as u64, strings_len) then
+            return ERR_BAD_FACE_HEADER
+        end
+        if not span_in_bounds(fh.license_off as u64, fh.license_len as u64, strings_len) then
+            return ERR_BAD_FACE_HEADER
+        end
+
+        // Mirror checks with FaceDirEntry
+        if fh.role ~= dir_role or fh.slant ~= dir_slant or fh.weight ~= dir_weight then
+            return ERR_BAD_FACE_HEADER
+        end
+        if (fh.flags as u32) ~= dir_flags then
+            return ERR_BAD_FACE_HEADER
+        end
+        if fh.width_class > WIDTH_MAX or fh.kern_format > KERN_SORTED_PAIRS then
+            return ERR_BAD_FACE_HEADER
+        end
+        if fh.upem < MIN_UPEM or fh.upem > MAX_UPEM then
+            return ERR_BAD_FACE_HEADER
+        end
+        if fh.ascent <= 0 or fh.descent > 0 or fh.line_gap < 0 then
+            return ERR_BAD_FACE_HEADER
+        end
+        if fh.x_height < 0 or fh.cap_height < 0 then
+            return ERR_BAD_FACE_HEADER
+        end
+        if fh.glyph_count == 0 or fh.glyph_count > MAX_GLYPHS then
+            return ERR_BAD_FACE_HEADER
+        end
+        if fh.reserved ~= 0 then
+            return ERR_BAD_FACE_HEADER
+        end
+
+        // Section offsets/lengths — strict monotonic & non-overlapping canonical order:
+        // cmap -> glyphs -> outlines (opt) -> kern (opt) -> msdf (opt)
+        local cmap_off: u64 = fh.cmap_off as u64
+        local cmap_len: u64 = fh.cmap_len as u64
+        local glyphs_off: u64 = fh.glyphs_off as u64
+        local glyphs_len: u64 = fh.glyphs_len as u64
+        local outlines_off: u64 = fh.outlines_off as u64
+        local outlines_len: u64 = fh.outlines_len as u64
+        local kern_off: u64 = fh.kern_off as u64
+        local kern_len: u64 = fh.kern_len as u64
+        local msdf_off: u64 = fh.msdf_off as u64
+        local msdf_len: u64 = fh.msdf_len as u64
+
+        local sec_end: u64 = FACE_HEADER_SIZE
+
+        if (cmap_off & 3) ~= 0 or cmap_off < sec_end or not span_in_bounds(cmap_off, cmap_len, face_len) then
+            return ERR_BAD_CMAP
+        end
+        sec_end = cmap_off + cmap_len
+
+        if (glyphs_off & 3) ~= 0 or glyphs_off < sec_end or not span_in_bounds(glyphs_off, glyphs_len, face_len) then
+            return ERR_BAD_GLYPHS
+        end
+        sec_end = glyphs_off + glyphs_len
+
+        if outlines_len > 0 then
+            if (outlines_off & 3) ~= 0 or outlines_off < sec_end or not span_in_bounds(outlines_off, outlines_len, face_len) then
+                return ERR_BAD_OUTLINE
+            end
+            sec_end = outlines_off + outlines_len
+        else
+            if outlines_off ~= 0 then
+                return ERR_BAD_OUTLINE
+            end
+        end
+
+        if kern_len > 0 then
+            if (kern_off & 3) ~= 0 or kern_off < sec_end or not span_in_bounds(kern_off, kern_len, face_len) then
+                return ERR_BAD_KERN
+            end
+            sec_end = kern_off + kern_len
+        end
+
+        local has_msdf_flag: bool = ((dir_flags & FACE_FLAG_HAS_MSDF) ~= 0)
+        if msdf_len == 0 then
+            if msdf_off ~= 0 or fh.msdf_density ~= 0 or fh.msdf_pxrange ~= 0 or has_msdf_flag then
+                return ERR_BAD_MSDF
+            end
+        else
+            if not has_msdf_flag or (msdf_off & 3) ~= 0 or msdf_off < sec_end or not span_in_bounds(msdf_off, msdf_len, face_len) then
+                return ERR_BAD_MSDF
+            end
+            sec_end = msdf_off + msdf_len
+        end
+
+        local st: u64 = verify_cmap_section(face_ptr, cmap_off, cmap_len, fh.glyph_count)
+        if st ~= OK then
+            return st
+        end
+
+        st = verify_glyphs_and_outlines(face_ptr, glyphs_off, glyphs_len, outlines_off, outlines_len, fh.glyph_count)
+        if st ~= OK then
+            return st
+        end
+
+        local has_kern_flag: bool = ((dir_flags & FACE_FLAG_HAS_KERN) ~= 0)
+        st = verify_kern_section(face_ptr, fh.kern_format, kern_off, kern_len, fh.glyph_count, has_kern_flag)
+        if st ~= OK then
+            return st
+        end
+
+        return OK
+    end
+
+    // ========================================================================
+    // Public Pack Verifier (Zero OOB Reads on Arbitrary Untrusted Input)
+    // ========================================================================
+
+    export function verify_pack(data: *const u8, len: u64): u64
+        if data == nil or len < FILE_HEADER_SIZE then
+            return ERR_TRUNCATED
+        end
+        if len > MAX_TOTAL_BYTES then
+            return ERR_BAD_PACK
+        end
+
+        local magic: u32 = read_u32_le(data, 0)
+        if magic ~= GFNT_MAGIC then
+            return ERR_BAD_MAGIC
+        end
+        local version: u16 = read_u16_le(data, 4)
+        if version ~= GFNT_VERSION then
+            return ERR_BAD_VERSION
+        end
+        local face_count: u32 = read_u16_le(data, 6) as u32
+        if face_count == 0 or face_count > MAX_FACES then
+            return ERR_BAD_FACE_COUNT
+        end
+        local flags: u32 = read_u32_le(data, 8)
+        if (flags & (~PACK_FLAG_HAS_CRC)) ~= 0 then
+            return ERR_BAD_PACK
+        end
+        local total_bytes: u64 = read_u32_le(data, 12) as u64
+        if total_bytes ~= len then
+            return ERR_TRUNCATED
+        end
+        local stored_crc: u32 = read_u32_le(data, 16)
+        local face_dir_off: u64 = read_u32_le(data, 20) as u64
+        if face_dir_off ~= FILE_HEADER_SIZE then
+            return ERR_BAD_FACE_DIR
+        end
+        local strings_off: u64 = read_u32_le(data, 24) as u64
+        local strings_len: u64 = read_u32_le(data, 28) as u64
+
+        // Reserved header words must be zero
+        if read_u32_le(data, 32) ~= 0 or read_u32_le(data, 36) ~= 0
+            or read_u32_le(data, 40) ~= 0 or read_u32_le(data, 44) ~= 0 then
+            return ERR_BAD_PACK
+        end
+
+        // Face directory bounds
+        local face_dir_bytes: u64 = (face_count as u64) * FACE_DIR_SIZE
+        if not span_in_bounds(face_dir_off, face_dir_bytes, len) then
+            return ERR_BAD_FACE_DIR
+        end
+
+        // String table alignment & bounds
+        if (strings_off & 3) ~= 0 or strings_len > (MAX_STRINGS_LEN as u64) then
+            return ERR_BAD_STRINGS
+        end
+        if strings_off < (face_dir_off + face_dir_bytes) then
+            return ERR_BAD_STRINGS
+        end
+        if not span_in_bounds(strings_off, strings_len, len) then
+            return ERR_BAD_STRINGS
+        end
+
+        // Optional CRC32C integrity check
+        if (flags & PACK_FLAG_HAS_CRC) ~= 0 then
+            local actual_crc: u32 = compute_pack_crc32c(data, len)
+            if actual_crc ~= stored_crc then
+                return ERR_BAD_CRC
+            end
+        end
+
+        // Validate every face (strictly monotonic & non-overlapping after string table)
+        local prev_end: u64 = align_up_4(strings_off + strings_len)
+        local i: u64 = 0
+        while i < (face_count as u64) do
+            local dir_off: u64 = face_dir_off + i * FACE_DIR_SIZE
+            local face_off: u64 = read_u32_le(data, dir_off) as u64
+            local face_len: u64 = read_u32_le(data, dir_off + 4) as u64
+            if face_off < prev_end then
+                return ERR_BAD_FACE_DIR
+            end
+            local st: u64 = verify_face(data, len, strings_len, dir_off)
+            if st ~= OK then
+                return st
+            end
+            prev_end = face_off + face_len
+            i += 1
+        end
+
+        return OK
+    end
+
+    // ========================================================================
+    // Runtime Query Helpers (Assumes Pack Passed verify_pack)
+    // ========================================================================
+
+    export function cmap_lookup(face_ptr: *const u8, fh: *const FaceHeader, codepoint: u32): u32
+        local cmap_ptr: *const u8 = ((face_ptr as usize) + (fh.cmap_off as usize)) as *const u8
+        if codepoint < 128 then
+            return read_u16_le(cmap_ptr, (codepoint as u64) * 2) as u32
+        end
+        local run_count: u64 = read_u32_le(cmap_ptr, 256) as u64
+        if run_count == 0 then
+            return 0
+        end
+        local lo: u64 = 0
+        local hi: u64 = run_count
+        while lo < hi do
+            local mid: u64 = lo + ((hi - lo) >> 1)
+            local roff: u64 = CMAP_HEADER_SIZE + mid * CODEPOINT_RUN_SIZE
+            local cp_start: u32 = read_u32_le(cmap_ptr, roff)
+            local count: u32 = read_u32_le(cmap_ptr, roff + 4)
+            if codepoint < cp_start then
+                hi = mid
+            elseif codepoint >= (cp_start + count) then
+                lo = mid + 1
+            else
+                local gid_start: u32 = read_u32_le(cmap_ptr, roff + 8)
+                return gid_start + (codepoint - cp_start)
+            end
+        end
+        return 0
+    end
+
+    export function kern_lookup(face_ptr: *const u8, fh: *const FaceHeader, left_gid: u32, right_gid: u32): i16
+        if fh.kern_format == KERN_NONE or fh.kern_len == 0 then
+            return 0
+        end
+        if left_gid >= fh.glyph_count or right_gid >= fh.glyph_count then
+            return 0
+        end
+        local kern_ptr: *const u8 = ((face_ptr as usize) + (fh.kern_off as usize)) as *const u8
+
+        if fh.kern_format == KERN_CLASS_MATRIX then
+            local n_right: u64 = read_u16_le(kern_ptr, 2) as u64
+            local cls_stride: u64 = align_up_4(fh.glyph_count as u64)
+            local c_left: u64 = kern_ptr[(left_gid as u64) + 8] as u64
+            local c_right: u64 = kern_ptr[cls_stride + (right_gid as u64) + 8] as u64
+            local mat_off: u64 = cls_stride + cls_stride + 8 + (c_left * n_right + c_right) * 2
+            return read_i16_le(kern_ptr, mat_off)
+        elseif fh.kern_format == KERN_SORTED_PAIRS then
+            local pair_count: u64 = read_u32_le(kern_ptr, 0) as u64
+            if pair_count == 0 then
+                return 0
+            end
+            local target: u32 = (left_gid << 16) | right_gid
+            local lo: u64 = 0
+            local hi: u64 = pair_count
+            while lo < hi do
+                local mid: u64 = lo + ((hi - lo) >> 1)
+                local poff: u64 = 4 + mid * KERN_PAIR_SIZE
+                local lg: u32 = read_u16_le(kern_ptr, poff) as u32
+                local rg: u32 = read_u16_le(kern_ptr, poff + 2) as u32
+                local key: u32 = (lg << 16) | rg
+                if target < key then
+                    hi = mid
+                elseif target > key then
+                    lo = mid + 1
+                else
+                    return read_i16_le(kern_ptr, poff + 4)
+                end
+            end
+        end
+        return 0
+    end
+
+end
